@@ -1,105 +1,29 @@
-# linux-perpetua
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/integration-hero-dark.svg"><img alt="One box per branch on a shelf." src="assets/integration-hero-light.svg"></picture><br><sub>Gold: waiting</sub></p>
 
-Perpetua is mainline Linux for phones and tablets that ship with an Android
-bootloader. It follows the latest Linux release and carries what a small set
-of devices needs to run it: their device trees, the drivers of their
-components and the fixes they need. The goal is to keep these devices working
-on every new release with as little work per release as possible. Perpetua is
-part of the [Denial](https://github.com/denialwm) project.
+<h1 align="center">perpetuum</h1>
 
-Each release has its own branch, `perpetua/v<version>`: the upstream tag
-`v<version>` with Perpetua's commits on top. The upstream README is
-[README](../README).
+<p align="center">Integration fork.</p>
 
-## Devices
+<p align="center"><a href="https://github.com/denialwm/linux-perpetua/commit/538e1ecdccb1afa4b509abc2713bc640c7d0242c"><img alt="upstream base: 538e1ecdccb1" src="https://img.shields.io/badge/upstream%20base-538e1ecdccb1-555?style=flat-square&amp;color=555"></a> <img alt="last rebuild: 2026-12-19 08:16 UTC" src="https://img.shields.io/badge/last%20rebuild-2026--12--19%2008%3A16%20UTC-555?style=flat-square&amp;color=555"> <img alt="branches included: 3" src="https://img.shields.io/badge/branches%20included-3-555?style=flat-square&amp;color=555"></p>
 
-| Codename     | Device                      | SoC                         |
-|--------------|-----------------------------|-----------------------------|
-| `aston`      | OnePlus 12R                 | Qualcomm SM8550             |
-| `barbet`     | Google Pixel 5a             | Qualcomm SM7250             |
-| `erhai`      | OnePlus Pad 3               | Qualcomm SM8750             |
-| `gts7xllite` | Samsung Galaxy Tab S7 FE 5G | Qualcomm SM7225             |
-| `iceland`    | OnePlus Pad 4               | Qualcomm Kaanapali (SM8850) |
-| `ivan`       | OnePlus Nord CE 2 5G        | MediaTek MT6877             |
-| `lavender`   | Xiaomi Redmi Note 7         | Qualcomm SDM660             |
-| `nx809j`     | Nubia RedMagic 11 Pro       | Qualcomm Kaanapali (SM8850) |
-| `oriole`     | Google Pixel 6              | Google Tensor (GS101)       |
-| `p3mini`     | DOOGEE T20 Mini             | Unisoc UMS9230              |
-| `pong`       | Nothing Phone (2)           | Qualcomm SM8475             |
-| `pudding`    | Xiaomi 17                   | Qualcomm Kaanapali (SM8850) |
-| `roadstr`    | Motorola Edge 70            | Qualcomm Eliza              |
-| `rtwo`       | Motorola Edge 40 Pro        | Qualcomm SM8550             |
-| `tb373fu`    | Lenovo Idea Tab Pro         | MediaTek MT6897             |
+<p align="center"><a href="https://github.com/denialwm/linux-perpetua">Upstream project</a></p>
 
-Every device has its own build: its own kernel image, with its own device tree
-built in, and its own configuration. `devices/<codename>/` holds each device,
-and [devices/README](../devices/README) describes the layout.
+---
 
-## Building
+<!-- AUTOGEN:BRANCHES START (scripts/update-readme writes this block) -->
 
-Perpetua builds like any arm64 kernel, with LLVM or a GCC cross compiler
-([requirements](../Documentation/process/changes.rst)). For the OnePlus Pad 4:
+## <picture><source media="(prefers-color-scheme: dark)" srcset="icons/fork-integration/lucide/git-pull-request-dark.svg"><img alt="Upstream changes icon" src="icons/fork-integration/lucide/git-pull-request-light.svg" width="20" align="absmiddle"></picture> Upstream changes
 
-```sh
-git clone -b perpetua/v7.3 https://github.com/denialwm/linux-perpetua.git
-cd linux-perpetua
-ARCH=arm64 LLVM=1 devices/config iceland ../build-iceland
-make ARCH=arm64 LLVM=1 O=../build-iceland Image modules
-make ARCH=arm64 LLVM=1 O=../build-iceland \
-     INSTALL_MOD_PATH="$PWD/../modules-iceland" modules_install
-```
+- **Dpu gamma lut** · <code>pr/dpu-gamma-lut</code><br><sub>Forwarded: <a href="https://github.com/denialwm/linux-perpetua/pull/199">PR #199</a> · Open · No review · No checks · 0 days open · Reason: temporary · Included</sub>
+- **Nx809j case thermal** · <code>pr/nx809j-case-thermal</code><br><sub>Forwarded: <a href="https://github.com/denialwm/linux-perpetua/pull/211">PR #211</a> · Open · No review · No checks · 0 days open · Reason: temporary · Included</sub>
+- **Vadc gen4 therm clamp** · <code>pr/vadc-gen4-therm-clamp</code><br><sub>Forwarded: <a href="https://github.com/denialwm/linux-perpetua/pull/210">PR #210</a> · Open · No review · No checks · 0 days open · Reason: temporary · Included</sub>
 
-`devices/config` merges defconfig with the device's configuration fragments,
-and fails when Kconfig drops an option that one of them asks for. The kernel is
-`../build-iceland/arch/arm64/boot/Image`, with the device tree built in.
+## <picture><source media="(prefers-color-scheme: dark)" srcset="icons/fork-integration/lucide/git-fork-dark.svg"><img alt="Fork-only changes icon" src="icons/fork-integration/lucide/git-fork-light.svg" width="20" align="absmiddle"></picture> Fork-only changes
 
-## Booting
+No branches in this group.
 
-Perpetua leaves the bootloader alone. It must be unlocked, and it keeps loading
-its own boot images and passing its own device tree. The kernel recognises that
-tree from the `/chosen/fdt-handoff` node of its built-in one, carries over what
-only the bootloader knows (the memory map, the firmware reservations, the
-ramdisk and the board addresses) and boots the built-in tree instead
-(`ARM64_FDT_HANDOFF`,
-[fdt-handoff.yaml](../Documentation/devicetree/bindings/arm/fdt-handoff.yaml)).
-On a running system, `/sys/firmware/devicetree/base/chosen/linux,fdt-handoff`
-shows that it did.
+<!-- AUTOGEN:BRANCHES END -->
 
-The devices use the GKI boot chain of Android 13 and later: the boot partition
-holds the kernel and init_boot holds the ramdisk. `devices/boot/android-gki`
-writes either image from the device's stock one, keeping its header and AVB
-properties. It needs `avbtool` and `unpack_bootimg`:
+---
 
-```sh
-devices/boot/android-gki boot stock/boot.img \
-    ../build-iceland/arch/arm64/boot/Image boot.img
-```
-
-Perpetua provides neither the ramdisk nor the root filesystem. Each device's
-configuration builds in what the ramdisk needs before the root filesystem is
-mounted; the modules go on the root filesystem.
-
-## Flashing
-
-From fastboot, writing the boot image replaces the kernel of the active slot:
-
-```sh
-fastboot flash boot boot.img
-```
-
-Keep the stock `boot.img` and `init_boot.img`: the bootloader is untouched, so
-writing them back with fastboot brings the stock kernel back. Write one
-partition at a time. When the ramdisk changes too, write init_boot first and
-boot it with the stock kernel, then write boot. Never change the active slot,
-and never write vbmeta, dtbo, vendor_boot or any bootloader or firmware
-partition.
-
-## Adding a device
-
-A device is added in three steps: import only what this tree is missing for
-it, boot it as is, then fix only what that boot shows broken. Fixes from the
-device's own kernel are not imported because they exist there.
-[devices/README](../devices/README) summarises the procedure, and
-[the add-device skill](../.claude/skills/add-device/SKILL.md) describes it in
-full, with its checks. [CONTRIBUTING.md](CONTRIBUTING.md) says how to send a
-device as a pull request.
+<sub>This fork combines its upstream base branch with selected changes in <code>integration</code>. <a href="https://github.com/recompithecus/integrate/blob/HEAD/MAINTAINING.md">How it works</a></sub>
