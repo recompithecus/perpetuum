@@ -102,6 +102,14 @@ static int sprd_gpio_direction_output(struct gpio_chip *chip,
 	return 0;
 }
 
+static int sprd_gpio_get_direction(struct gpio_chip *chip, unsigned int offset)
+{
+	if (sprd_gpio_read(chip, offset, SPRD_GPIO_DIR))
+		return GPIO_LINE_DIRECTION_OUT;
+
+	return GPIO_LINE_DIRECTION_IN;
+}
+
 static int sprd_gpio_get(struct gpio_chip *chip, unsigned int offset)
 {
 	return sprd_gpio_read(chip, offset, SPRD_GPIO_DATA);
@@ -247,6 +255,7 @@ static int sprd_gpio_probe(struct platform_device *pdev)
 	sprd_gpio->chip.set = sprd_gpio_set;
 	sprd_gpio->chip.direction_input = sprd_gpio_direction_input;
 	sprd_gpio->chip.direction_output = sprd_gpio_direction_output;
+	sprd_gpio->chip.get_direction = sprd_gpio_get_direction;
 
 	irq = &sprd_gpio->chip.irq;
 	gpio_irq_chip_set_chip(irq, &sprd_gpio_irqchip);
