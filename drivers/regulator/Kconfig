@@ -1529,6 +1529,14 @@ config REGULATOR_S5M8767
 	 via I2C bus. S5M8767A have 9 Bucks and 28 LDOs output and
 	 supports DVS mode with 8bits of output voltage control.
 
+config REGULATOR_SC2703_DISPLAY
+	tristate "Unisoc SC2703 display supply"
+	depends on I2C && OF
+	select REGMAP_I2C
+	help
+	  This driver switches the display rails of the SC2703 as one group
+	  and reports their faults.
+
 config REGULATOR_SC2730
 	tristate "Spreadtrum SC2730 power regulator driver"
 	depends on MFD_SC27XX_PMIC || COMPILE_TEST
