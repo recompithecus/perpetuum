@@ -427,6 +427,16 @@ config PCIE_GS101
 	  DesignWare based, so the driver uses the DesignWare core
 	  functions. Say Y here to use the Wi-Fi chip of these phones.
 
+config PCIE_ROC1
+	bool "Unisoc UD710 PCIe2 host controller"
+	depends on OF && PCI_MSI
+	depends on ARCH_SPRD || COMPILE_TEST
+	select PCIE_DW_HOST
+	select MFD_SYSCON
+	help
+	  The PCIe2 controller of the Unisoc UD710, with the power sequence of
+	  the Marlin3 Wi-Fi and Bluetooth chip behind it.
+
 config PCIE_FU740
 	bool "SiFive FU740 PCIe controller"
 	depends on PCI_MSI
