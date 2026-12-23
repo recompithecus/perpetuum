@@ -144,6 +144,16 @@ config SCSI_UFS_SPRD
 	  Select this if you have UFS controller on Unisoc chipset.
 	  If unsure, say N.
 
+config SCSI_UFS_SPRD_ROC1
+	tristate "Unisoc UD710 UFS host controller"
+	depends on SCSI_UFSHCD_PLATFORM && (ARCH_SPRD || COMPILE_TEST)
+	select MFD_SYSCON
+	help
+	  UFS host controller of the Unisoc UD710. Its PHY and its resets
+	  differ from the later controllers that SCSI_UFS_SPRD supports.
+
+	  If unsure, say N.
+
 config SCSI_UFS_ROCKCHIP
 	tristate "Rockchip UFS host controller driver"
 	depends on SCSI_UFSHCD_PLATFORM && (ARCH_ROCKCHIP || COMPILE_TEST)
