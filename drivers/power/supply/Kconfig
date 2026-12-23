@@ -1185,6 +1185,14 @@ config CHARGER_CROS_CONTROL
 	  This driver can also be built as a module. If so, the module will be
 	  called cros_charge-control.
 
+config CHARGER_SC2703_STATUS
+	tristate "Unisoc SC2703 charger status"
+	depends on I2C && OF
+	help
+	  Say Y to see whether the SC2703 charger has power and charges. It
+	  does not configure charging: that stays as the bootloader or the
+	  previous kernel left it.
+
 config CHARGER_SC2731
 	tristate "Spreadtrum SC2731 charger driver"
 	depends on MFD_SC27XX_PMIC || COMPILE_TEST

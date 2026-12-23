@@ -126,6 +126,7 @@ obj-$(CONFIG_CHARGER_CROS_CONTROL)	+= cros_charge-control.o
 obj-$(CONFIG_CHARGER_CROS_USBPD)	+= cros_usbpd-charger.o
 obj-$(CONFIG_CHARGER_CROS_PCHG)	+= cros_peripheral_charger.o
 obj-$(CONFIG_CHARGER_SC2731)	+= sc2731_charger.o
+obj-$(CONFIG_CHARGER_SC2703_STATUS)	+= sc2703-status.o
 obj-$(CONFIG_CHARGER_SC8517)	+= sc8517_charger.o
 obj-$(CONFIG_CHARGER_SC8547)	+= sc8547_charger.o
 obj-$(CONFIG_CHARGER_SC8547_SVOOC)	+= sc8547_svooc.o
