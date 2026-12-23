@@ -297,4 +297,13 @@ config FPGA_MGR_EFINIX_SPI
 
 source "drivers/fpga/tests/Kconfig"
 
+config FPGA_JINGPAD_NX
+	tristate "Lattice CrossLink-NX of the JingPad A1"
+	depends on SPI && GPIOLIB && RESET_CONTROLLER
+	select CRYPTO_LIB_SHA256
+	help
+	  The FPGA that splits the DSI link of the JingPad A1 for its panel.
+	  It accepts one configuration only, the one of the vendor kernel,
+	  which is not part of this tree.
+
 endif # FPGA
