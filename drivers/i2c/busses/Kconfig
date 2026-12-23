@@ -1170,6 +1170,15 @@ config I2C_SIMTEC
 	  This driver can also be built as a module. If so, the module
 	  will be called i2c-simtec.
 
+config I2C_ROC1_HW
+	tristate "Unisoc UD710 hardware-assisted I2C"
+	depends on OF && HAS_IOMEM
+	depends on ARCH_SPRD || COMPILE_TEST
+	help
+	  The I2C controller of the UD710 that also sends the voltage requests
+	  of the CPUs without software. This driver only does SMBus byte
+	  transfers through its register window for the CPUs.
+
 config I2C_SPRD
 	tristate "Spreadtrum I2C interface"
 	depends on I2C=y && (ARCH_SPRD || COMPILE_TEST)
