@@ -212,6 +212,15 @@ config USB_DWC3_GENERIC_PLAT
 	  the dwc3 child node in the device tree.
 	  Say 'Y' or 'M' here if your platform integrates DWC3 in a similar way.
 
+config USB_DWC3_ROC1
+	tristate "Unisoc UD710"
+	depends on OF && COMMON_CLK
+	depends on ARCH_SPRD || COMPILE_TEST
+	select MFD_SYSCON
+	help
+	  Support the DesignWare Core USB3 IP in the Unisoc UD710, fixed to
+	  the peripheral role at high speed.
+
 config USB_DWC3_APPLE
 	tristate "Apple Silicon DWC3 Platform Driver"
 	depends on OF && ARCH_APPLE
