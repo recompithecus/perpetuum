@@ -122,7 +122,7 @@ static unsigned long _sprd_pll_recalc_rate(const struct sprd_pll *pll,
 		refin = refin / 2;
 
 	if (!pinternal(pll, cfg, PLL_DIV_S)) {
-		rate = refin * pinternal_val(pll, cfg, PLL_N) * CLK_PLL_10M;
+		rate = refin * pinternal_val(pll, cfg, PLL_N) * CLK_PLL_1M;
 	} else {
 		nint = pinternal_val(pll, cfg, PLL_NINT);
 		if (pinternal(pll, cfg, PLL_SDM_EN))
