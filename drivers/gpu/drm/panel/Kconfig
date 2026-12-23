@@ -441,6 +441,16 @@ config DRM_PANEL_JADARD_JD9365DA_H3
 	  WXGA MIPI DSI panel. The panel support TFT dot matrix LCD with
 	  800RGBx1280 dots at maximum.
 
+config DRM_PANEL_JINGPAD
+	tristate "JingPad A1 panel"
+	depends on OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	depends on FPGA_JINGPAD_NX
+	help
+	  The 1512x2072 AMOLED panel of the JingPad A1, an rm69380 behind a
+	  Lattice CrossLink-NX.
+
 config DRM_PANEL_JDI_LPM102A188A
 	tristate "JDI LPM102A188A DSI panel"
 	depends on GPIOLIB
