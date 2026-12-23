@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config DRM_SPRD_UD710
+	tristate "DRM support for the Unisoc UD710"
+	depends on ARCH_SPRD || COMPILE_TEST
+	depends on DRM && OF && COMMON_CLK
+	select DRM_GEM_DMA_HELPER
+	select DRM_KMS_HELPER
+	select DRM_MIPI_DSI
+	select MFD_SYSCON
+	select VIDEOMODE_HELPERS
+	help
+	  The display controller and the DSI host of the Unisoc UD710.
+	  DRM_SPRD supports the older ones of the SC9863A.
+
+	  If M is selected the module will be called sprd-ud710-drm.
