@@ -19,3 +19,12 @@ config PINCTRL_SPRD_SC9860
 	select PINCTRL_SPRD
 	help
 	  Say Y here to enable Spreadtrum SC9860 pinctrl driver
+
+config PINCTRL_SPRD_ROC1
+	tristate "Unisoc UD710 pinctrl driver"
+	depends on OF
+	depends on ARCH_SPRD || COMPILE_TEST
+	select PINCTRL_SPRD
+	help
+	  Say Y here to enable the pinctrl driver of the Unisoc UD710, which
+	  its vendor kernel calls roc1.
