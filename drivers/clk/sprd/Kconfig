@@ -38,4 +38,13 @@ config SPRD_UMS9230_CLK
 	  Support for the global clock controller on ums9230 devices.
 	  Say Y if you want to use peripheral devices on ums9230 SoC.
 
+config ROC1_CLK
+	tristate "Support for the Unisoc UD710 clocks"
+	depends on (ARM64 && ARCH_SPRD) || COMPILE_TEST
+	default ARM64 && ARCH_SPRD
+	help
+	  Support for the clock controllers of the Unisoc UD710, which its
+	  vendor kernel calls roc1.
+	  Say Y if you want to use peripheral devices on this SoC.
+
 endif
