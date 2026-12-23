@@ -17,6 +17,8 @@
 /* PMIC global control registers definition */
 #define SC27XX_MODULE_EN0		0xc08
 #define SC27XX_CLK_EN0			0xc18
+#define SC2730_MODULE_EN0		0x1808
+#define SC2730_CLK_EN0			0x1810
 #define SC27XX_FGU_EN			BIT(7)
 #define SC27XX_FGU_RTC_EN		BIT(6)
 
@@ -69,7 +71,37 @@
 #define SC27XX_FGU_IDEAL_RESISTANCE	20000
 
 /*
+ * struct sc27xx_fgu_variant_data: what differs between the PMICs
+ * @module_en: global register that enables the FGU
+ * @clk_en: global register that enables the RTC clock of the FGU
+ * @cap_mask: the part of the saved capacity that holds whole percent
+ */
+struct sc27xx_fgu_variant_data {
+	u32 module_en;
+	u32 clk_en;
+	u32 cap_mask;
+};
+
+static const struct sc27xx_fgu_variant_data sc2731_fgu_data = {
+	.module_en = SC27XX_MODULE_EN0,
+	.clk_en = SC27XX_CLK_EN0,
+	.cap_mask = SC27XX_FGU_CAP_AREA_MASK,
+};
+
+/*
+ * The vendor kernel of SC2730 boards saves whole percent in bits 7:0 and
+ * tenths in bits 11:8. Use the same layout: a board can boot either kernel,
+ * and each one starts from what the other saved.
+ */
+static const struct sc27xx_fgu_variant_data sc2730_fgu_data = {
+	.module_en = SC2730_MODULE_EN0,
+	.clk_en = SC2730_CLK_EN0,
+	.cap_mask = GENMASK(7, 0),
+};
+
+/*
  * struct sc27xx_fgu_data: describe the FGU device
+ * @pdata: the PMIC variant
  * @regmap: regmap for register access
  * @dev: platform device
  * @battery: battery power supply
@@ -95,6 +127,7 @@
  * @resist_table: resistance percent table with corresponding temperature
  */
 struct sc27xx_fgu_data {
+	const struct sc27xx_fgu_variant_data *pdata;
 	struct regmap *regmap;
 	struct device *dev;
 	struct power_supply *battery;
@@ -242,7 +275,8 @@ static int sc27xx_fgu_save_last_cap(struct sc27xx_fgu_data *data, int cap)
 
 	ret = regmap_update_bits(data->regmap,
 				 data->base + SC27XX_FGU_USER_AREA_SET,
-				 SC27XX_FGU_CAP_AREA_MASK, cap);
+				 SC27XX_FGU_CAP_AREA_MASK,
+				 cap & data->pdata->cap_mask);
 	if (ret)
 		return ret;
 
@@ -273,7 +307,7 @@ static int sc27xx_fgu_read_last_cap(struct sc27xx_fgu_data *data, int *cap)
 	if (ret)
 		return ret;
 
-	*cap = value & SC27XX_FGU_CAP_AREA_MASK;
+	*cap = value & data->pdata->cap_mask;
 	return 0;
 }
 
@@ -415,7 +449,8 @@ static int sc27xx_fgu_get_cur_now(struct sc27xx_fgu_data *data, int *val)
 	 * It is ADC values reading from registers which need to convert to
 	 * corresponding current values.
 	 */
-	*val = sc27xx_fgu_adc_to_current(data, cur - SC27XX_FGU_CUR_BASIC_ADC);
+	*val = sc27xx_fgu_adc_to_current(data, (int)cur -
+					 SC27XX_FGU_CUR_BASIC_ADC);
 
 	return 0;
 }
@@ -552,6 +587,14 @@ static int sc27xx_fgu_get_status(struct sc27xx_fgu_data *data, int *status)
 	union power_supply_propval val;
 	struct power_supply *psy;
 	int i, ret = -EINVAL;
+
+	if (device_property_present(data->dev, "power-supplies")) {
+		ret = power_supply_get_property_from_supplier(data->battery,
+					POWER_SUPPLY_PROP_STATUS, &val);
+		if (!ret)
+			*status = val.intval;
+		return ret;
+	}
 
 	for (i = 0; i < ARRAY_SIZE(sc27xx_charger_supply_name); i++) {
 		psy = power_supply_get_by_name(sc27xx_charger_supply_name[i]);
@@ -936,8 +979,8 @@ static void sc27xx_fgu_disable(void *_data)
 {
 	struct sc27xx_fgu_data *data = _data;
 
-	regmap_update_bits(data->regmap, SC27XX_CLK_EN0, SC27XX_FGU_RTC_EN, 0);
-	regmap_update_bits(data->regmap, SC27XX_MODULE_EN0, SC27XX_FGU_EN, 0);
+	regmap_update_bits(data->regmap, data->pdata->clk_en, SC27XX_FGU_RTC_EN, 0);
+	regmap_update_bits(data->regmap, data->pdata->module_en, SC27XX_FGU_EN, 0);
 }
 
 static int sc27xx_fgu_cap_to_clbcnt(struct sc27xx_fgu_data *data, int capacity)
@@ -1046,7 +1089,7 @@ static int sc27xx_fgu_hw_init(struct sc27xx_fgu_data *data)
 		return ret;
 
 	/* Enable the FGU module */
-	ret = regmap_update_bits(data->regmap, SC27XX_MODULE_EN0,
+	ret = regmap_update_bits(data->regmap, data->pdata->module_en,
 				 SC27XX_FGU_EN, SC27XX_FGU_EN);
 	if (ret) {
 		dev_err(data->dev, "failed to enable fgu\n");
@@ -1054,7 +1097,7 @@ static int sc27xx_fgu_hw_init(struct sc27xx_fgu_data *data)
 	}
 
 	/* Enable the FGU RTC clock to make it work */
-	ret = regmap_update_bits(data->regmap, SC27XX_CLK_EN0,
+	ret = regmap_update_bits(data->regmap, data->pdata->clk_en,
 				 SC27XX_FGU_RTC_EN, SC27XX_FGU_RTC_EN);
 	if (ret) {
 		dev_err(data->dev, "failed to enable fgu RTC clock\n");
@@ -1130,9 +1173,9 @@ static int sc27xx_fgu_hw_init(struct sc27xx_fgu_data *data)
 	return 0;
 
 disable_clk:
-	regmap_update_bits(data->regmap, SC27XX_CLK_EN0, SC27XX_FGU_RTC_EN, 0);
+	regmap_update_bits(data->regmap, data->pdata->clk_en, SC27XX_FGU_RTC_EN, 0);
 disable_fgu:
-	regmap_update_bits(data->regmap, SC27XX_MODULE_EN0, SC27XX_FGU_EN, 0);
+	regmap_update_bits(data->regmap, data->pdata->module_en, SC27XX_FGU_EN, 0);
 
 	return ret;
 }
@@ -1153,6 +1196,10 @@ static int sc27xx_fgu_probe(struct platform_device *pdev)
 		dev_err(dev, "failed to get regmap\n");
 		return -ENODEV;
 	}
+
+	data->pdata = device_get_match_data(dev);
+	if (!data->pdata)
+		return -EINVAL;
 
 	ret = device_property_read_u32(dev, "reg", &data->base);
 	if (ret) {
@@ -1328,7 +1375,8 @@ static const struct dev_pm_ops sc27xx_fgu_pm_ops = {
 };
 
 static const struct of_device_id sc27xx_fgu_of_match[] = {
-	{ .compatible = "sprd,sc2731-fgu", },
+	{ .compatible = "sprd,sc2730-fgu", .data = &sc2730_fgu_data },
+	{ .compatible = "sprd,sc2731-fgu", .data = &sc2731_fgu_data },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, sc27xx_fgu_of_match);
