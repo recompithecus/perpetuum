@@ -1132,6 +1132,14 @@ config SPRD_WATCHDOG
 	  Say Y here to include watchdog timer supported
 	  by Spreadtrum system.
 
+config SC2730_WATCHDOG
+	tristate "Unisoc SC2730 PMIC watchdog"
+	depends on MFD_SC27XX_PMIC
+	select WATCHDOG_CORE
+	help
+	  Say Y here to support the watchdog of the SC2730 PMIC, which resets
+	  the whole device. A watchdog that already runs is kept running.
+
 config PM8916_WATCHDOG
 	tristate "Qualcomm PM8916 pmic watchdog"
 	depends on OF && MFD_SPMI_PMIC
