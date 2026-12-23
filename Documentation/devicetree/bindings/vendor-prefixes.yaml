@@ -913,6 +913,8 @@ patternProperties:
     description: Jide Tech
   "^jiiov,.*":
     description: Shanghai JIIOV Technology Co., Ltd.
+  "^jingling,.*":
+    description: Beijing Jingling Information System Technology Co., Ltd.
   "^joz,.*":
     description: JOZ BV
   "^jty,.*":

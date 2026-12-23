@@ -40,6 +40,10 @@ properties:
           - const: sprd,ums9230
 
       - items:
+          - const: jingling,jingpad-a1
+          - const: sprd,ud710
+
+      - items:
           - enum:
               - sprd,ums9620-2h10
           - const: sprd,ums9620
