@@ -2729,6 +2729,10 @@ int of_genpd_add_provider_simple(struct device_node *np,
 		dev_set_drv_sync_state(dev, genpd_sync_state);
 	}
 
+	/* The node and its pins belong to the device that provides the domain. */
+	if (dev)
+		dev_set_of_node_reused(&genpd->dev);
+
 	put_device(dev);
 
 	ret = device_add(&genpd->dev);
@@ -2785,6 +2789,7 @@ int of_genpd_add_provider_onecell(struct device_node *np,
 	unsigned int i;
 	int ret = -EINVAL;
 	bool sync_state = false;
+	bool node_reused;
 
 	if (!np || !data)
 		return -EINVAL;
@@ -2802,6 +2807,8 @@ int of_genpd_add_provider_onecell(struct device_node *np,
 	else
 		dev_set_drv_sync_state(dev, genpd_sync_state);
 
+	/* The node and its pins belong to the device that provides the domains. */
+	node_reused = dev;
 	put_device(dev);
 
 	for (i = 0; i < data->num_domains; i++) {
@@ -2814,6 +2821,8 @@ int of_genpd_add_provider_onecell(struct device_node *np,
 
 		genpd->dev.parent = genpd_provider_bus;
 		genpd->dev.of_node = np;
+		if (node_reused)
+			dev_set_of_node_reused(&genpd->dev);
 
 		if (sync_state && !genpd_is_no_sync_state(genpd)) {
 			genpd->sync_state = GENPD_SYNC_STATE_ONECELL;
