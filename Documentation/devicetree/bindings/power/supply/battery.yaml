@@ -105,6 +105,16 @@ properties:
       look up the resistance percent according to current temperature to get an
       accurate batterty internal resistance in different temperatures.
 
+  voltage-temp-table:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    items:
+      items:
+        - description: voltage of the battery's temperature sensor in microvolt
+        - description: battery temperature in tenths of a degree Celsius, plus 1000
+    description: |
+      A lookup table for the temperature sensor inside the battery, from its
+      highest voltage to its lowest. Unisoc's kernel has the same table.
+
   ocv-capacity-celsius:
     description: |
       An array containing the temperature in degree Celsius,

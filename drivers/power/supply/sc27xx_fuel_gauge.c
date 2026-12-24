@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 // Copyright (C) 2018 Spreadtrum Communications Inc.
 
+#include <linux/fixp-arith.h>
 #include <linux/gpio/consumer.h>
 #include <linux/iio/consumer.h>
 #include <linux/interrupt.h>
@@ -11,6 +12,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
 
@@ -100,6 +102,16 @@ static const struct sc27xx_fgu_variant_data sc2730_fgu_data = {
 };
 
 /*
+ * struct sc27xx_fgu_temp_point: one point of the battery's temperature sensor
+ * @uv: the voltage of the sensor in uV
+ * @temp: the temperature in tenths of a degree Celsius, plus 1000
+ */
+struct sc27xx_fgu_temp_point {
+	u32 uv;
+	u32 temp;
+};
+
+/*
  * struct sc27xx_fgu_data: describe the FGU device
  * @pdata: the PMIC variant
  * @regmap: regmap for register access
@@ -125,6 +137,8 @@ static const struct sc27xx_fgu_variant_data sc2730_fgu_data = {
  * @calib_resist: the real resistance of coulomb counter chip in uOhm
  * @cap_table: capacity table with corresponding ocv
  * @resist_table: resistance percent table with corresponding temperature
+ * @temp_table_len: the length of the table of the temperature sensor
+ * @temp_table: the temperature sensor, from its highest voltage (cold) down
  */
 struct sc27xx_fgu_data {
 	const struct sc27xx_fgu_variant_data *pdata;
@@ -152,6 +166,8 @@ struct sc27xx_fgu_data {
 	int calib_resist;
 	struct power_supply_battery_ocv_table *cap_table;
 	struct power_supply_resistance_temp_table *resist_table;
+	int temp_table_len;
+	struct sc27xx_fgu_temp_point *temp_table;
 };
 
 static int sc27xx_fgu_cap_to_clbcnt(struct sc27xx_fgu_data *data, int capacity);
@@ -533,13 +549,11 @@ static int sc27xx_fgu_get_vbat_ocv(struct sc27xx_fgu_data *data, int *val)
 		return ret;
 
 	resistance = data->internal_resist;
-	if (data->resist_table_len > 0) {
-		ret = sc27xx_fgu_get_temp(data, &temp);
-		if (ret)
-			return ret;
-
+	/* The table is in degrees. Without a temperature the plain value has to do. */
+	if (data->resist_table_len > 0 && !sc27xx_fgu_get_temp(data, &temp)) {
 		resistance = power_supply_temp2resist_simple(data->resist_table,
-						data->resist_table_len, temp);
+						data->resist_table_len,
+						DIV_ROUND_CLOSEST(temp, 10));
 		resistance = data->internal_resist * resistance / 100;
 	}
 
@@ -561,9 +575,82 @@ static int sc27xx_fgu_get_charge_vol(struct sc27xx_fgu_data *data, int *val)
 	return 0;
 }
 
+/*
+ * The sensor is a thermistor: its voltage falls when the battery gets warm.
+ * Outside the table there is no answer. A number there would look like a
+ * temperature that somebody measured.
+ */
+static int sc27xx_fgu_volt_to_temp(const struct sc27xx_fgu_temp_point *table,
+				   int len, int uv, int *temp)
+{
+	int i;
+
+	if (len < 2 || uv > (int)table[0].uv || uv < (int)table[len - 1].uv)
+		return -ENODATA;
+
+	for (i = 1; uv < (int)table[i].uv; i++)
+		;
+
+	*temp = fixp_linear_interpolate(table[i].uv, table[i].temp,
+					table[i - 1].uv, table[i - 1].temp,
+					uv) - 1000;
+	return 0;
+}
+
+/* The temperature of the battery in tenths of a degree Celsius */
 static int sc27xx_fgu_get_temp(struct sc27xx_fgu_data *data, int *temp)
 {
-	return iio_read_channel_processed(data->channel, temp);
+	int ret, mv;
+
+	ret = iio_read_channel_processed(data->channel, &mv);
+	if (ret < 0)
+		return ret;
+
+	return sc27xx_fgu_volt_to_temp(data->temp_table, data->temp_table_len,
+				       mv * 1000, temp);
+}
+
+/* "voltage-temp-table" of the battery: <uV, tenths of a degree + 1000>, ... */
+static int sc27xx_fgu_read_temp_table(struct sc27xx_fgu_data *data,
+				      struct device *dev)
+{
+	struct sc27xx_fgu_temp_point *table;
+	struct fwnode_handle *battery;
+	int i, cells, ret;
+
+	battery = fwnode_find_reference(dev_fwnode(dev), "monitored-battery", 0);
+	if (IS_ERR(battery))
+		return PTR_ERR(battery);
+
+	cells = fwnode_property_count_u32(battery, "voltage-temp-table");
+	if (cells < 4 || cells % 2) {
+		ret = cells < 0 ? cells : -EINVAL;
+		goto put;
+	}
+
+	table = devm_kmalloc_array(dev, cells / 2, sizeof(*table), GFP_KERNEL);
+	if (!table) {
+		ret = -ENOMEM;
+		goto put;
+	}
+
+	ret = fwnode_property_read_u32_array(battery, "voltage-temp-table",
+					     (u32 *)table, cells);
+	if (ret)
+		goto put;
+
+	for (i = 1; i < cells / 2; i++) {
+		if (table[i].uv >= table[i - 1].uv) {
+			ret = -EINVAL;
+			goto put;
+		}
+	}
+
+	data->temp_table = table;
+	data->temp_table_len = cells / 2;
+put:
+	fwnode_handle_put(battery);
+	return ret;
 }
 
 static int sc27xx_fgu_get_health(struct sc27xx_fgu_data *data, int *health)
@@ -1221,6 +1308,11 @@ static int sc27xx_fgu_probe(struct platform_device *pdev)
 		dev_err(dev, "failed to get IIO channel\n");
 		return PTR_ERR(data->channel);
 	}
+
+	ret = sc27xx_fgu_read_temp_table(data, dev);
+	if (ret)
+		dev_warn(dev, "no temperature of the battery, voltage-temp-table: %d\n",
+			 ret);
 
 	data->charge_chan = devm_iio_channel_get(dev, "charge-vol");
 	if (IS_ERR(data->charge_chan)) {
