@@ -236,11 +236,9 @@ static int sprd_eic_set_config(struct gpio_chip *chip, unsigned int offset,
 	return -ENOTSUPP;
 }
 
-static void sprd_eic_irq_mask(struct irq_data *data)
+static void sprd_eic_mask(struct gpio_chip *chip, u32 offset)
 {
-	struct gpio_chip *chip = irq_data_get_irq_chip_data(data);
 	struct sprd_eic *sprd_eic = gpiochip_get_data(chip);
-	u32 offset = irqd_to_hwirq(data);
 
 	switch (sprd_eic->type) {
 	case SPRD_EIC_DEBOUNCE:
@@ -259,7 +257,14 @@ static void sprd_eic_irq_mask(struct irq_data *data)
 	default:
 		dev_err(chip->parent, "Unsupported EIC type.\n");
 	}
+}
 
+static void sprd_eic_irq_mask(struct irq_data *data)
+{
+	struct gpio_chip *chip = irq_data_get_irq_chip_data(data);
+	u32 offset = irqd_to_hwirq(data);
+
+	sprd_eic_mask(chip, offset);
 	gpiochip_disable_irq(chip, offset);
 }
 
@@ -290,11 +295,9 @@ static void sprd_eic_irq_unmask(struct irq_data *data)
 	}
 }
 
-static void sprd_eic_irq_ack(struct irq_data *data)
+static void sprd_eic_ack(struct gpio_chip *chip, u32 offset)
 {
-	struct gpio_chip *chip = irq_data_get_irq_chip_data(data);
 	struct sprd_eic *sprd_eic = gpiochip_get_data(chip);
-	u32 offset = irqd_to_hwirq(data);
 
 	switch (sprd_eic->type) {
 	case SPRD_EIC_DEBOUNCE:
@@ -312,6 +315,11 @@ static void sprd_eic_irq_ack(struct irq_data *data)
 	default:
 		dev_err(chip->parent, "Unsupported EIC type.\n");
 	}
+}
+
+static void sprd_eic_irq_ack(struct irq_data *data)
+{
+	sprd_eic_ack(irq_data_get_irq_chip_data(data), irqd_to_hwirq(data));
 }
 
 static int sprd_eic_irq_set_type(struct irq_data *data, unsigned int flow_type)
@@ -558,6 +566,19 @@ static void sprd_eic_handle_one_type(struct gpio_chip *chip)
 			u32 offset = bank * SPRD_EIC_PER_BANK_NR + n;
 
 			girq = irq_find_mapping(chip->irq.domain, offset);
+			if (!girq) {
+				/*
+				 * Left enabled by the system that ran before.
+				 * Without a user nobody acknowledges it, and it
+				 * would come again for ever.
+				 */
+				sprd_eic_mask(chip, offset);
+				sprd_eic_ack(chip, offset);
+				dev_warn_ratelimited(chip->parent,
+						     "%s: EIC %u has no user, masked\n",
+						     chip->label, offset);
+				continue;
+			}
 
 			generic_handle_irq(girq);
 			sprd_eic_toggle_trigger(chip, girq, offset);

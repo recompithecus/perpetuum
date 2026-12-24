@@ -86,6 +86,22 @@ static int sprd_pmic_eic_read(struct gpio_chip *chip, unsigned int offset,
 	return !!(value & BIT(SPRD_PMIC_EIC_BIT(offset)));
 }
 
+/* No interrupt from these EICs, also none that is pending already. */
+static int sprd_pmic_eic_silence(struct sprd_pmic_eic *pmic_eic, u32 eics)
+{
+	int ret;
+
+	ret = regmap_update_bits(pmic_eic->map, pmic_eic->offset + SPRD_PMIC_EIC_IE,
+				 eics, 0);
+	if (!ret)
+		ret = regmap_update_bits(pmic_eic->map,
+					 pmic_eic->offset + SPRD_PMIC_EIC_TRIG, eics, 0);
+	if (!ret)
+		ret = regmap_write(pmic_eic->map, pmic_eic->offset + SPRD_PMIC_EIC_IC,
+				   eics);
+	return ret;
+}
+
 static int sprd_pmic_eic_request(struct gpio_chip *chip, unsigned int offset)
 {
 	sprd_pmic_eic_update(chip, offset, SPRD_PMIC_EIC_DMSK, 1);
@@ -275,10 +291,21 @@ static irqreturn_t sprd_pmic_eic_irq_handler(int irq, void *data)
 	status = val & SPRD_PMIC_EIC_DATA_MASK;
 
 	for_each_set_bit(n, &status, chip->ngpio) {
+		girq = irq_find_mapping(chip->irq.domain, n);
+		if (!girq) {
+			/*
+			 * Nobody here asked for this one. There is no descriptor
+			 * to handle, and with a NULL one this thread, which
+			 * serves every interrupt of the PMIC, would die.
+			 */
+			sprd_pmic_eic_silence(pmic_eic, BIT(n));
+			dev_warn(chip->parent, "EIC %u has no user, masked\n", n);
+			continue;
+		}
+
 		/* Clear the interrupt */
 		sprd_pmic_eic_update(chip, n, SPRD_PMIC_EIC_IC, 1);
 
-		girq = irq_find_mapping(chip->irq.domain, n);
 		handle_nested_irq(girq);
 
 		/*
@@ -306,6 +333,7 @@ static int sprd_pmic_eic_probe(struct platform_device *pdev)
 {
 	struct gpio_irq_chip *irq;
 	struct sprd_pmic_eic *pmic_eic;
+	u32 enabled;
 	int ret;
 
 	pmic_eic = devm_kzalloc_obj(&pdev->dev, *pmic_eic);
@@ -327,6 +355,20 @@ static int sprd_pmic_eic_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "Failed to get PMIC EIC base address.\n");
 		return ret;
 	}
+
+	/*
+	 * The kernel or bootloader that ran before can leave EICs enabled: the
+	 * vendor's kernel does so with the ones of the cable and the headset
+	 * when it starts another kernel. Nobody has asked for one here yet.
+	 */
+	ret = regmap_read(pmic_eic->map, pmic_eic->offset + SPRD_PMIC_EIC_IE, &enabled);
+	if (!ret)
+		ret = sprd_pmic_eic_silence(pmic_eic, SPRD_PMIC_EIC_DATA_MASK);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret, "Failed to mask the EICs.\n");
+	if (enabled & SPRD_PMIC_EIC_DATA_MASK)
+		dev_info(&pdev->dev, "masked EICs that were left enabled: %#x\n",
+			 enabled & (u32)SPRD_PMIC_EIC_DATA_MASK);
 
 	ret = devm_request_threaded_irq(&pdev->dev, pmic_eic->irq, NULL,
 					sprd_pmic_eic_irq_handler,

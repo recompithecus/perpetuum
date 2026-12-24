@@ -209,9 +209,21 @@ static void sprd_gpio_irq_handler(struct irq_desc *desc)
 		unsigned long reg = readl_relaxed(base + SPRD_GPIO_MIS) &
 			SPRD_GPIO_BANK_MASK;
 
-		for_each_set_bit(n, &reg, SPRD_GPIO_BANK_NR)
-			generic_handle_domain_irq(chip->irq.domain,
-						  bank * SPRD_GPIO_BANK_NR + n);
+		for_each_set_bit(n, &reg, SPRD_GPIO_BANK_NR) {
+			u32 offset = bank * SPRD_GPIO_BANK_NR + n;
+
+			if (generic_handle_domain_irq(chip->irq.domain, offset) != -EINVAL)
+				continue;
+			/*
+			 * Left enabled by the system that ran before. Without a
+			 * user nobody acknowledges it, and a level would keep
+			 * this CPU here for ever.
+			 */
+			sprd_gpio_update(chip, offset, SPRD_GPIO_IE, 0);
+			sprd_gpio_update(chip, offset, SPRD_GPIO_IC, 1);
+			dev_warn_ratelimited(chip->parent,
+					     "line %u has no user, masked\n", offset);
+		}
 	}
 	chained_irq_exit(ic, desc);
 }
