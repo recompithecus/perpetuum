@@ -238,6 +238,13 @@ static int ufs_roc1_init(struct ufs_hba *hba)
 		       UFSHCD_QUIRK_BROKEN_AUTO_HIBERN8;
 	hba->caps |= UFSHCD_CAP_CLK_GATING | UFSHCD_CAP_HIBERN8_WITH_CLK_GATING;
 
+	/*
+	 * Workaround: at most two entries in the PRDT. With three or more this
+	 * controller sometimes loses the data of an entry although the command
+	 * ends well. The cause is not known.
+	 */
+	hba->host->sg_tablesize = 2;
+
 	return 0;
 }
 
