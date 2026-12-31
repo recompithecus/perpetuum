@@ -795,4 +795,13 @@ config KEYBOARD_CYPRESS_SF
 	  To compile this driver as a module, choose M here: the
 	  module will be called cypress-sf.
 
+config KEYBOARD_SAMSUNG_STM32_POGO
+	tristate "Samsung SM-X910 STM32 pogo keyboard"
+	depends on I2C
+	depends on GPIOLIB
+	depends on REGULATOR
+	help
+	  Book Cover Keyboards of the Galaxy Tab S9 Ultra. KEYBOARD_SAMSUNG_POGO
+	  is the driver for the older protocol of the Galaxy Tab S7 FE.
+
 endif
