@@ -1153,6 +1153,11 @@ properties:
           - const: qcom,sm7325
 
       - items:
+          - const: samsung,gts6lwifi
+          - const: qcom,sm8150p
+          - const: qcom,sm8150
+
+      - items:
           - enum:
               - microsoft,surface-duo
               - qcom,sm8150-hdk
