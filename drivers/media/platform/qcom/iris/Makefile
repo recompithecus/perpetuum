@@ -1,3 +1,33 @@
+ifeq ($(CONFIG_GTS6LWIFI),y)
+qcom-iris-objs += gts6lwifi/iris_buffer.o \
+             gts6lwifi/iris_common.o \
+             gts6lwifi/iris_core.o \
+             gts6lwifi/iris_ctrls.o \
+             gts6lwifi/iris_firmware.o \
+             gts6lwifi/iris_hfi_common.o \
+             gts6lwifi/iris_hfi_gen1_command.o \
+             gts6lwifi/iris_hfi_gen1_response.o \
+             gts6lwifi/iris_hfi_gen2_command.o \
+             gts6lwifi/iris_hfi_gen2_packet.o \
+             gts6lwifi/iris_hfi_gen2_response.o \
+             gts6lwifi/iris_hfi_queue.o \
+             gts6lwifi/iris_platform_gen2.o \
+             gts6lwifi/iris_platform_sm8250.o \
+             gts6lwifi/iris_power.o \
+             gts6lwifi/iris_probe.o \
+             gts6lwifi/iris_resources.o \
+             gts6lwifi/iris_state.o \
+             gts6lwifi/iris_utils.o \
+             gts6lwifi/iris_vidc.o \
+             gts6lwifi/iris_vb2.o \
+             gts6lwifi/iris_vdec.o \
+             gts6lwifi/iris_venc.o \
+             gts6lwifi/iris_vpu2.o \
+             gts6lwifi/iris_vpu3x.o \
+             gts6lwifi/iris_vpu_buffer.o \
+             gts6lwifi/iris_vpu_common.o \
+
+else
 qcom-iris-objs += iris_buffer.o \
              iris_common.o \
              iris_core.o \
@@ -32,5 +62,7 @@ qcom-iris-objs += iris_buffer.o \
              iris_vpu_ar50lt.o \
              iris_vpu_buffer.o \
              iris_vpu_common.o \
+
+endif
 
 obj-$(CONFIG_VIDEO_QCOM_IRIS) += qcom-iris.o
