@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * The same tablet with the video decoder. TrustZone takes only Samsung's file,
+ * which has this name in Samsung's tree. Without its driver the node keeps the
+ * memory buses at full speed, so it has a tree of its own.
+ */
+#include "sm8550-samsung-gts9uwifi-daisen.dts"
+
+&iris {
+	firmware-name = "qcom/vpu/vpu30_4v.mbn";
+
+	status = "okay";
+};
