@@ -25,7 +25,11 @@ snd-soc-apq8096-y := apq8096.o
 snd-soc-sc7180-y := sc7180.o
 snd-soc-sc7280-y := sc7280.o
 snd-soc-sdm845-y := sdm845.o
+ifeq ($(CONFIG_GTS6LWIFI),y)
+snd-soc-sm8250-y := gts6lwifi.o
+else
 snd-soc-sm8250-y := sm8250.o
+endif
 snd-soc-sc8280xp-y := sc8280xp.o
 snd-soc-qcom-common-y := common.o
 snd-soc-qcom-sdw-y := sdw.o
