@@ -77,3 +77,5 @@ obj-$(CONFIG_OPLUS_UFF_FP) += oplus-uff-fp.o
 obj-$(CONFIG_TEE_FP) += tee-fp.o
 
 obj-$(CONFIG_FPC_QSEE) += fpc-qsee.o
+obj-$(CONFIG_FINGERPRINT_EGIS_EL721) += egis_el721.o
+obj-$(CONFIG_STAR_K250A_LEGO) += snvm/

@@ -47,3 +47,7 @@ obj-$(CONFIG_SAMSUNG_GTS9UWIFI_SEC_LOG) += samsung-gts9uwifi-sec-log.o
 obj-$(CONFIG_QCOM_PBS) +=	qcom-pbs.o
 obj-$(CONFIG_QCOM_UBWC_CONFIG) += ubwc_config.o
 obj-$(CONFIG_QCOM_OPLUS_SENSOR_DEVINFO) += oplus-sensor-devinfo.o
+obj-$(CONFIG_QCOM_SPCOM) += spcom.o
+obj-$(CONFIG_QCOM_SPSS_UTILS) += spss_utils.o
+obj-$(CONFIG_QCOM_SP_HLOS_HEAP) += qcom_sp_hlos_heap.o
+obj-$(CONFIG_QCOM_SPSS_IRQ) += qcom_spss_irq.o

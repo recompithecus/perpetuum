@@ -336,6 +336,34 @@ config SAMSUNG_GTS9UWIFI_SEC_LOG
 
 	  Say Y only for the SM-X910 bring-up kernel.
 
+config QCOM_SPCOM
+	tristate "Channels to the Qualcomm secure processor"
+	depends on ARCH_QCOM && QCOM_SPSS
+	help
+	  /dev/spcom and its channels, which Qualcomm's and Samsung's secure
+	  services use to talk to the secure processor of QCOM_SPSS.
+
+config QCOM_SPSS_UTILS
+	tristate "Start events of the Qualcomm secure processor"
+	depends on ARCH_QCOM && QCOM_SPSS
+	help
+	  /dev/spss_utils, which Qualcomm's services sec_nvm and spdaemon use to
+	  wait for each other.
+
+config QCOM_SP_HLOS_HEAP
+	tristate "Memory shared with the Qualcomm secure processor"
+	depends on ARCH_QCOM && QCOM_SCM && DMABUF_HEAPS && DMA_CMA
+	help
+	  The DMA-BUF heap qcom,sp-hlos. Each buffer belongs to Linux and to the
+	  secure processor while it exists.
+
+config QCOM_SPSS_IRQ
+	tristate "Interrupt of the secure processor of the SM-X910"
+	depends on ARCH_QCOM && QCOM_IPCC
+	help
+	  /dev/qsee_ipc_irq_spss, for the service that listens to the secure
+	  processor. It loads by name only.
+
 endif
 
 # Options selected by other drivers from different subsystems must be outside
