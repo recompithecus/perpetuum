@@ -2,6 +2,7 @@
 
 #include <linux/aperture.h>
 #include <linux/clk.h>
+#include <linux/dma-mapping.h>
 #include <linux/interconnect.h>
 #include <linux/minmax.h>
 #include <linux/of_address.h>
@@ -968,6 +969,13 @@ static int simpledrm_probe(struct platform_device *pdev)
 	struct drm_sysfb_device *sysfb;
 	struct drm_device *dev;
 	int ret;
+
+	/* GPU buffers can live above 4 GiB. */
+	if (IS_ENABLED(CONFIG_GTS6LWIFI)) {
+		ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(64));
+		if (ret)
+			return ret;
+	}
 
 	sdev = simpledrm_device_create(&simpledrm_driver, pdev);
 	if (IS_ERR(sdev))
