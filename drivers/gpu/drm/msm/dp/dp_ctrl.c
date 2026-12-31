@@ -1739,8 +1739,17 @@ static int msm_dp_ctrl_link_train(struct msm_dp_ctrl_private *ctrl,
 	}
 
 	if (ret) {
-		DRM_ERROR("link training of LTTPR(s) failed. ret=%d\n", ret);
-		goto end;
+		/*
+		 * Train the sink through the LTTPRs in transparent mode
+		 * instead: the mode every LTTPR starts in, and the one a
+		 * retimer that dropped out of non-transparent mode answers
+		 * in. Stay transparent for the rest of this enable.
+		 */
+		DRM_ERROR("link training of LTTPR(s) failed, ret=%d: training the sink with the LTTPR(s) transparent\n",
+			  ret);
+		ctrl->link->lttpr_count = 0;
+		if (drm_dp_lttpr_set_transparent_mode(ctrl->aux, true))
+			goto end;
 	}
 
 	ret = msm_dp_ctrl_link_train_1_2(ctrl, panel, training_step, DP_PHY_DPRX);
@@ -2415,6 +2424,16 @@ int msm_dp_ctrl_on_link(struct msm_dp_ctrl *msm_dp_ctrl,
 			panel->link_info.num_lanes;
 		if (panel->msm_dp_mode.out_fmt_is_yuv_420)
 			pixel_rate >>= 1;
+
+		/*
+		 * The LTTPRs were put in non-transparent mode at HPD time.
+		 * A retimer in a dock can reset after that, while the dock
+		 * brings up its own ports, and then leaves training of its
+		 * PHY to fail. Run the mode sequence again before training,
+		 * as i915 does in intel_dp_start_link_train().
+		 */
+		ctrl->link->lttpr_count =
+			msm_dp_link_lttpr_init(ctrl->link, panel->dpcd);
 	}
 
 	drm_dbg_dp(ctrl->drm_dev, "rate=%d, num_lanes=%d, pixel_rate=%lu\n",
