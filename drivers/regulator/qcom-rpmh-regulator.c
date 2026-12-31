@@ -279,7 +279,7 @@ static int rpmh_regulator_vrm_get_voltage_sel(struct regulator_dev *rdev)
 	struct rpmh_vreg *vreg = rdev_get_drvdata(rdev);
 	int ret, uV = 0;
 
-	if (vreg->voltage_selector < 0) {
+	if (!IS_ENABLED(CONFIG_GTS6LWIFI) && vreg->voltage_selector < 0) {
 		ret = _rpmh_regulator_vrm_get_voltage(rdev, &uV);
 		if (!ret && uV != 0)
 			vreg->voltage_selector = regulator_map_voltage_linear_range(rdev,
@@ -642,7 +642,8 @@ static int rpmh_regulator_init_vreg(struct rpmh_vreg *vreg, struct device *dev,
 	 * Read back what the bootloader set before registering: registration
 	 * applies the initial mode, and that request then updates the cache.
 	 */
-	ret = rpmh_regulator_determine_initial_mode(vreg);
+	/* Samsung AOP never answers RPMh reads on the Tab S6. */
+	ret = IS_ENABLED(CONFIG_GTS6LWIFI) ? 0 : rpmh_regulator_determine_initial_mode(vreg);
 	if (ret < 0)
 		dev_err(dev, "%pOFn: failed to read the initial mode\n", node);
 
