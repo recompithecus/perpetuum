@@ -14,6 +14,15 @@
 
 #define CS48L32_SILICON_ID	0x48a32
 
+/*
+ * The Galaxy Tab S6 fits a CS48L33, which is the same Tacna family part with a
+ * different part number in the low byte of DEVID. The stock driver rejects it
+ * with "Unknown device ID: 0x48a33" before touching anything else. Samsung's own
+ * firmware for this device is named cs48l32-dsp1-ctrl.wmfw, which is the reason
+ * to believe the two are register compatible.
+ */
+#define CS48L33_SILICON_ID	0x48a33
+
 #define CS48L32_32K_MCLK1		0
 
 #define CS48L32_SFT_RESET_MAGIC		0x5a000000
