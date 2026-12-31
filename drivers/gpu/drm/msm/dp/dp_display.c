@@ -1161,7 +1161,8 @@ static int msm_dp_display_probe_tail(struct device *dev)
 	if (IS_ERR(dp->next_bridge)) {
 		ret = PTR_ERR(dp->next_bridge);
 		dp->next_bridge = NULL;
-		if (dp->is_edp || ret != -ENODEV)
+		if (dp->is_edp ||
+		    (ret != -ENODEV && ret != -EPROBE_DEFER))
 			return ret;
 	}
 
@@ -1682,6 +1683,21 @@ void msm_dp_bridge_hpd_notify(struct drm_bridge *bridge,
 	struct msm_dp *msm_dp_display = msm_dp_bridge->msm_dp_display;
 	struct msm_dp_display_private *dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
 	u32 hpd_link_status = 0;
+
+	if (READ_ONCE(msm_dp_bridge->defer_hpd_until_resume)) {
+		if (!READ_ONCE(msm_dp_bridge->deferred_hpd_pending) ||
+		    status == connector_status_connected)
+			WRITE_ONCE(msm_dp_bridge->deferred_hpd_status, status);
+		WRITE_ONCE(msm_dp_bridge->deferred_hpd_pending, true);
+		drm_dbg_dp(dp->drm_dev,
+			   "deferring Type-C DP HPD status=%d until first resume\n",
+			   status);
+		return;
+	}
+
+	if (READ_ONCE(msm_dp_bridge->deferred_hpd_pending) &&
+	    cancel_delayed_work(&msm_dp_bridge->deferred_hpd_work))
+		WRITE_ONCE(msm_dp_bridge->deferred_hpd_pending, false);
 
 	if (pm_runtime_resume_and_get(&msm_dp_display->pdev->dev)) {
 		DRM_ERROR("failed to pm_runtime_resume\n");
