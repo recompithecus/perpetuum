@@ -34,6 +34,7 @@
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
+#include <linux/samsung_wacom.h>
 #include <linux/sizes.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
@@ -601,6 +602,11 @@ static void goodix_berlin_touch_handler(struct goodix_berlin_core *cd)
 	if (touch_num > GOODIX_BERLIN_MAX_TOUCH) {
 		dev_warn(cd->dev, "invalid touch num %d\n", touch_num);
 		return;
+	}
+
+	if (samsung_wacom_should_suppress_touch()) {
+		/* Also let go of the fingers from before the pen came near. */
+		touch_num = 0;
 	}
 
 	if (goodix_berlin_points_size(cd, touch_num) >

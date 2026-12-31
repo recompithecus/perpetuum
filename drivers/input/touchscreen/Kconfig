@@ -1480,6 +1480,13 @@ config TOUCHSCREEN_HIMAX_HX83112B
 	  To compile this driver as a module, choose M here: the
 	  module will be called himax_hx83112b.
 
+config TOUCHSCREEN_SAMSUNG_WACOM_W90XX
+	tristate "Samsung SM-X910 Wacom W90xx EMR digitiser"
+	depends on I2C
+	help
+	  S Pen digitiser of the Galaxy Tab S9 Ultra. wacom_i2c, wacom_w9000 and
+	  wacom_w9021 read other report layouts.
+
 endif
 
 config TOUCHSCREEN_FOCALTECH_FT3680
