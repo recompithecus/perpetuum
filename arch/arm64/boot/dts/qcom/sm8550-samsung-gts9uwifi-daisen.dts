@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * The Galaxy Tab S9 Ultra Wi-Fi with everything that Simon's tablet uses. The
+ * tree of the pull request stays as it is; this one adds DisplayPort, the
+ * keyboard cover, the light and the vibration, the driver of the port for the
+ * pen, the log of the recovery, and a way back when the handoff fails.
+ */
+#include <dt-bindings/leds/common.h>
+
+#include "sm8550-samsung-gts9uwifi.dts"
+
+/ {
+	chosen {
+		/*
+		 * The words of vendor_boot, which this replaces. The initramfs
+		 * finds the root by its label; it and /proc/bootconfig arrive in
+		 * the ramdisk of the bootloader.
+		 */
+		bootargs = "root=LABEL=TABS9U_ROOT rootfstype=ext4 rw rootwait bootconfig console=tty0 loglevel=7 printk.devkmsg=on log_buf_len=4M panic=10 clk_ignore_unused pd_ignore_unused regulator_ignore_unused msm.separate_gpu_kms=1 lsm=landlock,yama,bpf systemd.show_status=true";
+
+		/*
+		 * The word tabs9u.handoff is in the command line of vendor_boot.
+		 * Without it, or when the handoff fails, the kernel runs on the
+		 * tree of the bootloader.
+		 */
+		fdt-handoff {
+			stock-compatible = "samsung,gts9uwifi";
+			stock-model = "Samsung Galaxy Tab S9 Ultra Wi-Fi";
+			stock-bootargs = "tabs9u.handoff";
+			stock-boots;
+			/* A later word wins, so vendor_boot can override these. */
+			keep-bootargs = "init=", "loglevel=", "ignore_loglevel",
+					"initcall_debug", "msm.", "drm.debug=",
+					"modprobe.blacklist=", "initcall_blacklist=",
+					"mem_sleep_default=", "pm_debug_messages",
+					"systemd.unit=", "systemd.log_level=",
+					"systemd.mask=", "nixos.",
+					"androidboot.em.model=";
+		};
+	};
+
+	pogo_vddo: pogo-vddo-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "pogo_vddo";
+
+		gpio = <&tlmm 10 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+
+		pinctrl-0 = <&pogo_vddo_en>;
+		pinctrl-names = "default";
+	};
+
+	sec-kernel-log {
+		compatible = "samsung,gts9uwifi-sec-kernel-log";
+		memory-region = <&sec_log_mem>;
+	};
+
+	vibrator {
+		compatible = "gpio-vibrator";
+		enable-gpios = <&tlmm 18 GPIO_ACTIVE_HIGH>;
+	};
+
+	sound {
+		displayport-playback-dai-link {
+			link-name = "DisplayPort0 Playback";
+
+			cpu {
+				sound-dai = <&q6apmbedai DISPLAY_PORT_RX_0>;
+			};
+
+			codec {
+				sound-dai = <&mdss_dp0>;
+			};
+
+			platform {
+				sound-dai = <&q6apm>;
+			};
+		};
+	};
+
+	/* The AUX channel of DisplayPort, which follows the way the plug is in */
+	sbu-mux {
+		compatible = "gpio-sbu-mux";
+
+		enable-gpios = <&tlmm 183 GPIO_ACTIVE_LOW>;
+		select-gpios = <&tlmm 180 GPIO_ACTIVE_HIGH>;
+
+		mode-switch;
+		orientation-switch;
+
+		port {
+			sbu_mux_in: endpoint {
+				remote-endpoint = <&typec_sbu_out>;
+			};
+		};
+	};
+};
+
+/*
+ * The driver of the port also reports the keyboard cover and the pen's charge.
+ * It is built in and takes the pen first. For a test of wacom_w9021, unbind it
+ * and bind the other one.
+ */
+&i2c3 {
+	digitizer@56 {
+		compatible = "samsung,gts9u-wacom-w90xx", "wacom,w9021";
+
+		avdd-supply = <&vreg_l13b_3p0>;
+		pdct-gpios = <&tlmm 137 GPIO_ACTIVE_HIGH>;
+
+		pinctrl-0 = <&epen_irqs>;
+	};
+};
+
+&i2c15 {
+	/* The controller of the cover is more reliable at 100 kHz. */
+	clock-frequency = <100000>;
+
+	status = "okay";
+
+	keyboard@2a {
+		compatible = "samsung,gts9u-stm32-pogo";
+		reg = <0x2a>;
+
+		vddo-supply = <&pogo_vddo>;
+		boot-gpios = <&tlmm 12 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&tlmm 13 GPIO_ACTIVE_LOW>;
+		connected-gpios = <&tlmm 62 GPIO_ACTIVE_HIGH>;
+		data-ready-gpios = <&tlmm 75 GPIO_ACTIVE_LOW>;
+		booster = <&pogo_boost>;
+
+		pinctrl-0 = <&pogo_control>, <&pogo_irqs>;
+		pinctrl-names = "default";
+
+		wakeup-source;
+	};
+};
+
+&i2c_hub_4 {
+	clock-frequency = <400000>;
+
+	status = "okay";
+
+	/* The driver of the cover owns its two registers. */
+	pogo_boost: booster@18 {
+		compatible = "max77816,kbd_boost";
+		reg = <0x18>;
+	};
+};
+
+&mdss_dp0 {
+	/*
+	 * The panel needs one suspend after a cold start, and an external
+	 * monitor before that resets the board.
+	 */
+	qcom,defer-hpd-until-first-resume;
+
+	status = "okay";
+};
+
+&pm8550_flash {
+	status = "okay";
+
+	led-0 {
+		function = LED_FUNCTION_FLASH;
+		color = <LED_COLOR_ID_WHITE>;
+		led-sources = <1>, <2>;
+		led-max-microamp = <300000>;
+		flash-max-microamp = <1000000>;
+		flash-max-timeout-us = <500000>;
+	};
+};
+
+&tlmm {
+	epen_irqs: epen-irqs-state {
+		pins = "gpio154", "gpio137";
+		function = "gpio";
+		drive-strength = <2>;
+		input-enable;
+		bias-disable;
+	};
+
+	pogo_control: pogo-control-state {
+		boot-pins {
+			pins = "gpio12";
+			function = "gpio";
+			drive-strength = <2>;
+			output-low;
+			bias-disable;
+		};
+
+		reset-pins {
+			pins = "gpio13";
+			function = "gpio";
+			drive-strength = <2>;
+			output-high;
+			bias-disable;
+		};
+	};
+
+	pogo_irqs: pogo-irqs-state {
+		pins = "gpio62", "gpio75";
+		function = "gpio";
+		drive-strength = <2>;
+		input-enable;
+		bias-disable;
+	};
+
+	pogo_vddo_en: pogo-vddo-en-state {
+		pins = "gpio10";
+		function = "gpio";
+		drive-strength = <2>;
+		output-low;
+		bias-disable;
+	};
+};
+
+&typec {
+	connector {
+		displayport = <&mdss_dp0>;
+
+		altmodes {
+			displayport {
+				svid = /bits/ 16 <0xff01>;
+				vdo = <0x00001c46>;
+			};
+		};
+
+		ports {
+			port@2 {
+				reg = <2>;
+
+				typec_sbu_out: endpoint {
+					remote-endpoint = <&sbu_mux_in>;
+				};
+			};
+		};
+	};
+};
