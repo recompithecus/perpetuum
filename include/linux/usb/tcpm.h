@@ -114,6 +114,10 @@ enum tcpm_transmit_type {
  *              Optional; The USB Communications Capable bit indicates if port
  *              partner is capable of communication over the USB data lines
  *              (e.g. D+/- or SS Tx/Rx). Called to notify the status of the bit.
+ * @try_snk_ms:
+ *		Optional; How long Try.SNK presents Rd before TCPM looks at the
+ *		partner, for a chip that reports Rp only once the partner has
+ *		turned VBUS on. 0 for tDRPTry.
  * @check_contaminant:
  *		Optional; The callback is called when CC pins report open status
  *		at the end of the deboumce period or when the port is still
@@ -147,6 +151,8 @@ struct tcpc_dev {
 	 * before a still-powered Source/UFP dock sends any PD message.
 	 */
 	bool (*consume_retained_sink_dfp)(struct tcpc_dev *dev);
+
+	unsigned int try_snk_ms;
 
 	int (*init)(struct tcpc_dev *dev);
 	int (*get_vbus)(struct tcpc_dev *dev);

@@ -5521,7 +5521,8 @@ static void run_state_machine(struct tcpm_port *port)
 		 *   Until then, ignore any state changes.
 		 */
 		tcpm_set_cc(port, TYPEC_CC_RD);
-		tcpm_set_state(port, SNK_TRY_WAIT, PD_T_DRP_TRY);
+		tcpm_set_state(port, SNK_TRY_WAIT,
+			       port->tcpc->try_snk_ms ?: PD_T_DRP_TRY);
 		break;
 	case SNK_TRY_WAIT:
 		if (tcpm_port_is_sink(port)) {
