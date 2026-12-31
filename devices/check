@@ -58,7 +58,8 @@ def parse_dts(text):
     node = root
     for line in text.splitlines():
         line = line.strip()
-        if m := re.fullmatch(r'(\S+) \{', line):
+        # In-tree dtc restores one or more labels from /__symbols__.
+        if m := re.fullmatch(r'(?:[A-Za-z_][A-Za-z_0-9]*:\s+)*(\S+) \{', line):
             child = node.setdefault('/nodes', {}).setdefault(m[1], {})
             stack.append(node)
             node = child

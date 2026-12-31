@@ -1,0 +1,21 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0
+"""Both label-restoring and older dtc must produce the same node keys."""
+
+from pathlib import Path
+import runpy
+
+parse = runpy.run_path(str(Path(__file__).with_name('check')))['parse_dts']
+for labels in ('', 'display: ', 'display: mdss: '):
+    tree = parse('''/ {
+        %sdisplay-subsystem@ae00000 {
+            status = "okay";
+        };
+        chosen {
+        };
+    };
+    ''' % labels)
+    assert tree['/nodes'] == {
+        'display-subsystem@ae00000': {'status': '"okay"'},
+        'chosen': {},
+    }
