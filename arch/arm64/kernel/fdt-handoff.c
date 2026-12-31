@@ -835,6 +835,14 @@ static int __init fdt_handoff_prepare(const void *stock, const char *builtin,
 	return fdt_handoff_check(output);
 }
 
+/* Whether the kernel also runs on the tree that the built-in one replaces. */
+static bool __init fdt_handoff_stock_boots(const void *builtin)
+{
+	int handoff = fdt_path_offset(builtin, "/chosen/fdt-handoff");
+
+	return handoff >= 0 && fdt_getprop(builtin, handoff, "stock-boots", NULL);
+}
+
 /* The tree to boot must outlive init: it stays initial_boot_params. */
 static u8 fdt_handoff_output[FDT_HANDOFF_CAPACITY] __aligned(8);
 static struct fdt_handoff_work fdt_handoff_work __initdata;
@@ -857,9 +865,11 @@ void * __init fdt_handoff(const void *stock, phys_addr_t kernel_start,
 		/*
 		 * The built-in tree is this device's, so the bootloader's tree
 		 * cannot run this kernel, and nothing can be reported this
-		 * early. Stop here.
+		 * early. Stop here, unless the built-in tree says otherwise.
 		 */
 		pr_emerg("FDT handoff failed: %s\n", fdt_strerror(ret));
+		if (fdt_handoff_stock_boots(__dtb_start))
+			return NULL;
 		while (true)
 			cpu_relax();
 	}
