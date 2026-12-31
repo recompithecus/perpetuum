@@ -4372,6 +4372,9 @@ static int qmp_combo_dp_power_on(struct phy *phy)
 	return 0;
 }
 
+static void qmp_combo_set_mode(struct qmp_combo *qmp, enum qmpphy_mode mode);
+static int qmp_combo_reconfigure_phy(struct qmp_combo *qmp, enum qmpphy_mode new_mode);
+
 static int qmp_combo_dp_power_off(struct phy *phy)
 {
 	struct qmp_combo *qmp = phy_get_drvdata(phy);
@@ -4387,6 +4390,16 @@ static int qmp_combo_dp_power_off(struct phy *phy)
 			     DP_TUNNELING_CLOCK_GEN_EN);
 
 	qmp->dp_powered_on = false;
+
+	/* The port's mode changed while DisplayPort was running */
+	if (qmp->typec_mode_pending && !qmp->usb4_init_count) {
+		qmp->typec_mode_pending = false;
+		if (!qmp->init_count)
+			qmp_combo_set_mode(qmp, qmp->typec_mode);
+		else if (qmp_combo_reconfigure_phy(qmp, qmp->typec_mode))
+			dev_err(qmp->dev, "failed to switch to Type-C mode %d\n",
+				qmp->typec_mode);
+	}
 
 	mutex_unlock(&qmp->phy_mutex);
 
@@ -4847,6 +4860,7 @@ static int qmp_combo_usb4_exit(struct phy *phy)
 
 	if (qmp->dp_powered_on) {
 		dev_dbg(qmp->dev, "usb4_exit: DP PHY is still in use, delaying switch\n");
+		qmp->typec_mode_pending = true;
 		return 0;
 	}
 
@@ -5417,6 +5431,8 @@ static int qmp_combo_typec_mux_set(struct typec_mux_dev *mux, struct typec_mux_s
 
 	if (qmp->qmpphy_mode != QMPPHY_MODE_USB3_ONLY && qmp->dp_powered_on) {
 		dev_dbg(qmp->dev, "typec_mux_set: DP PHY is still in use, delaying switch\n");
+		qmp->typec_mode = new_mode;
+		qmp->typec_mode_pending = true;
 		return 0;
 	}
 
