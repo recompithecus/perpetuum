@@ -65,8 +65,10 @@ static const struct mfd_cell s2mpg12_devs[] = {
 	MFD_CELL_NAME("s2mpg12-regulator"),
 };
 
+/* Only the LDOs and GPIOs so far: no interrupt, no RTC on this PMIC yet. */
 static const struct mfd_cell s2mpg13_devs[] = {
 	MFD_CELL_NAME("s2mpg13-regulator"),
+	MFD_CELL_OF("s2mpg13-gpio", NULL, NULL, 0, 0, "samsung,s2mpg13-gpio"),
 };
 
 static const struct resource s2mps11_rtc_resources[] = {
@@ -193,7 +195,7 @@ sec_pmic_parse_dt_pdata(struct device *dev)
 {
 	struct sec_platform_data *pd;
 
-	pd = devm_kzalloc(dev, sizeof(*pd), GFP_KERNEL);
+	pd = devm_kzalloc_obj(dev, *pd);
 	if (!pd)
 		return ERR_PTR(-ENOMEM);
 
@@ -213,7 +215,7 @@ int sec_pmic_probe(struct device *dev, int device_type, unsigned int irq,
 	struct sec_pmic_dev *sec_pmic;
 	int ret, num_sec_devs;
 
-	sec_pmic = devm_kzalloc(dev, sizeof(*sec_pmic), GFP_KERNEL);
+	sec_pmic = devm_kzalloc_obj(dev, *sec_pmic);
 	if (!sec_pmic)
 		return -ENOMEM;
 

@@ -2417,6 +2417,50 @@ static const struct qmp_phy_init_tbl sdx65_qmp_pcie_pcs_lane1_tbl[] = {
 	QMP_PHY_INIT_CFG(QPHY_V5_20_PCS_LANE1_INSIG_MX_CTRL2, 0x00),
 };
 
+static const struct qmp_phy_init_tbl shikra_pcie_serdes_tbl[] = {
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_BIAS_EN_CLKBUFLR_EN, 0x18),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_CLK_ENABLE1, 0x10),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_BG_TRIM, 0xf),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_LOCK_CMP_EN, 0x1),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_VCO_TUNE_MAP, 0x0),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_VCO_TUNE_TIMER1, 0xff),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_VCO_TUNE_TIMER2, 0x1f),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_CMN_CONFIG, 0x6),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_PLL_IVCO, 0xf),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_HSCLK_SEL, 0x0),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_SVS_MODE_CLK_SEL, 0x1),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_CORE_CLK_EN, 0x20),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_CORECLK_DIV, 0xa),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_RESETSM_CNTRL, 0x20),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_BG_TIMER, 0x9),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_SYSCLK_EN_SEL, 0xa),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_DEC_START_MODE0, 0x82),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_DIV_FRAC_START3_MODE0, 0x3),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_DIV_FRAC_START2_MODE0, 0x55),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_DIV_FRAC_START1_MODE0, 0x55),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_LOCK_CMP3_MODE0, 0x0),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_LOCK_CMP2_MODE0, 0xd),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_LOCK_CMP1_MODE0, 0x04),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_CLK_SELECT, 0x35),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_SYS_CLK_CTRL, 0x2),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_SYSCLK_BUF_ENABLE, 0x1f),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_CP_CTRL_MODE0, 0x4),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_PLL_RCTRL_MODE0, 0x16),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_PLL_CCTRL_MODE0, 0x30),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_INTEGLOOP_GAIN1_MODE0, 0x0),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_INTEGLOOP_GAIN0_MODE0, 0x80),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_BIAS_EN_CTRL_BY_PSM, 0x1),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_BG_TIMER, 0xa),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_SSC_EN_CENTER, 0x1),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_SSC_PER1, 0x31),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_SSC_PER2, 0x1),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_SSC_ADJ_PER1, 0x2),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_SSC_ADJ_PER2, 0x0),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_SSC_STEP_SIZE1, 0x2f),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_SSC_STEP_SIZE2, 0x19),
+	QMP_PHY_INIT_CFG(QSERDES_V2_COM_CLK_EP_DIV, 0x19),
+};
+
 static const struct qmp_phy_init_tbl sm8450_qmp_gen3_pcie_serdes_tbl[] = {
 	QMP_PHY_INIT_CFG(QSERDES_V5_COM_SYSCLK_EN_SEL, 0x08),
 	QMP_PHY_INIT_CFG(QSERDES_V5_COM_CLK_SELECT, 0x34),
@@ -4008,6 +4052,14 @@ struct qmp_phy_cfg {
 	unsigned long aux_clock_rate;
 };
 
+enum qmp_pcie_cesta_state {
+	QMP_CESTA_IDLE,
+	QMP_CESTA_RESERVED,
+	QMP_CESTA_CLOCKS_OFF,
+	QMP_CESTA_ASLEEP,
+	QMP_CESTA_PIPE_PENDING,
+};
+
 struct qmp_pcie {
 	struct device *dev;
 
@@ -4033,6 +4085,10 @@ struct qmp_pcie {
 	struct clk_bulk_data pipe_clks[2];
 	int num_pipe_clks;
 
+	/* Serialized by the PHY mutex. */
+	enum qmp_pcie_cesta_state cesta_state;
+	int cesta_vregs_on;
+
 	struct reset_control_bulk_data *resets;
 	struct reset_control *nocsr_reset;
 	struct regulator_bulk_data *vregs;
@@ -4043,38 +4099,6 @@ struct qmp_pcie {
 	struct clk_fixed_rate pipe_clk_fixed;
 	struct clk_fixed_rate aux_clk_fixed;
 };
-
-static bool qphy_checkbits(const void __iomem *base, u32 offset, u32 val)
-{
-	u32 reg;
-
-	reg = readl(base + offset);
-	return (reg & val) == val;
-}
-
-static inline void qphy_setbits(void __iomem *base, u32 offset, u32 val)
-{
-	u32 reg;
-
-	reg = readl(base + offset);
-	reg |= val;
-	writel(reg, base + offset);
-
-	/* ensure that above write is through */
-	readl(base + offset);
-}
-
-static inline void qphy_clrbits(void __iomem *base, u32 offset, u32 val)
-{
-	u32 reg;
-
-	reg = readl(base + offset);
-	reg &= ~val;
-	writel(reg, base + offset);
-
-	/* ensure that above write is through */
-	readl(base + offset);
-}
 
 /* list of clocks required by phy */
 static const char * const qmp_pciephy_clk_l[] = {
@@ -4642,6 +4666,32 @@ static const struct qmp_phy_cfg sdm845_qhp_pciephy_cfg = {
 	.pwrdn_ctrl		= SW_PWRDN | REFCLK_DRV_DSBL,
 	.phy_status		= PHYSTATUS,
 };
+
+static const struct qmp_phy_cfg shikra_pciephy_cfg = {
+	.lanes			= 1,
+
+	.offsets		= &qmp_pcie_offsets_v2,
+
+	.tbls = {
+		.serdes		= shikra_pcie_serdes_tbl,
+		.serdes_num	= ARRAY_SIZE(shikra_pcie_serdes_tbl),
+		.tx		= qcs615_pcie_tx_tbl,
+		.tx_num		= ARRAY_SIZE(qcs615_pcie_tx_tbl),
+		.rx		= qcs615_pcie_rx_tbl,
+		.rx_num		= ARRAY_SIZE(qcs615_pcie_rx_tbl),
+		.pcs		= qcs615_pcie_pcs_tbl,
+		.pcs_num	= ARRAY_SIZE(qcs615_pcie_pcs_tbl),
+	},
+	.reset_list		= sdm845_pciephy_reset_l,
+	.num_resets		= ARRAY_SIZE(sdm845_pciephy_reset_l),
+	.vreg_list		= qmp_phy_vreg_l,
+	.num_vregs		= ARRAY_SIZE(qmp_phy_vreg_l),
+	.regs			= pciephy_v2_regs_layout,
+
+	.pwrdn_ctrl		= SW_PWRDN | REFCLK_DRV_DSBL,
+	.phy_status		= PHYSTATUS,
+};
+
 
 static const struct qmp_phy_cfg sm8250_qmp_gen3x1_pciephy_cfg = {
 	.lanes			= 1,
@@ -5880,7 +5930,11 @@ static int qmp_pcie_enable(struct phy *phy)
 
 static int qmp_pcie_disable(struct phy *phy)
 {
+	struct qmp_pcie *qmp = phy_get_drvdata(phy);
 	int ret;
+
+	if (qmp->cesta_state != QMP_CESTA_IDLE)
+		return -EBUSY;
 
 	ret = qmp_pcie_power_off(phy);
 	if (ret)
@@ -5892,6 +5946,9 @@ static int qmp_pcie_disable(struct phy *phy)
 static int qmp_pcie_set_mode(struct phy *phy, enum phy_mode mode, int submode)
 {
 	struct qmp_pcie *qmp = phy_get_drvdata(phy);
+
+	if (qmp->cesta_state != QMP_CESTA_IDLE)
+		return -EBUSY;
 
 	switch (submode) {
 	case PHY_MODE_PCIE_RC:
@@ -5938,6 +5995,93 @@ static int qmp_pcie_drv_clks_on(struct qmp_pcie *qmp)
 	return 0;
 }
 
+static int qmp_pcie_cesta_prepare(struct qmp_pcie *qmp)
+{
+	int ret;
+
+	if (qmp->cfg != &qmp_v8_gen3x2_pciephy_cfg ||
+	    qmp->mode != PHY_MODE_PCIE_RC || qmp->pipe_clks[1].clk)
+		return -EOPNOTSUPP;
+
+	if (qmp->cesta_state != QMP_CESTA_IDLE ||
+	    qmp->phy->init_count != 1 || qmp->phy->power_count != 1)
+		return -EBUSY;
+
+	ret = clk_handoff_reserve(qmp->pipe_clks[0].clk);
+	if (ret)
+		return ret;
+
+	qmp->cesta_state = QMP_CESTA_RESERVED;
+	return 0;
+}
+
+static int qmp_pcie_cesta_enter(struct qmp_pcie *qmp)
+{
+	int i, ret;
+
+	if (qmp->cesta_state != QMP_CESTA_RESERVED)
+		return -EINVAL;
+	if (qmp->phy->init_count != 1 || qmp->phy->power_count != 1)
+		return -EBUSY;
+
+	ret = clk_handoff(qmp->pipe_clks[0].clk);
+	if (ret)
+		return ret;
+
+	qmp_pcie_drv_clks_off(qmp);
+	qmp->cesta_state = QMP_CESTA_CLOCKS_OFF;
+
+	/* Track partial progress: only the RC knows when it is safe to undo. */
+	qmp->cesta_vregs_on = qmp->cfg->num_vregs;
+	while (qmp->cesta_vregs_on) {
+		i = qmp->cesta_vregs_on - 1;
+		ret = regulator_disable(qmp->vregs[i].consumer);
+		if (ret)
+			return ret;
+		qmp->cesta_vregs_on--;
+	}
+
+	device_set_wakeup_path(qmp->dev);
+	qmp->cesta_state = QMP_CESTA_ASLEEP;
+	return 0;
+}
+
+/* The RC must recover the controller before requesting EXIT or ABORT. */
+static int qmp_pcie_cesta_restore(struct qmp_pcie *qmp, bool abort)
+{
+	int i, ret;
+
+	if (qmp->cesta_state == QMP_CESTA_IDLE ||
+	    (!abort && qmp->cesta_state == QMP_CESTA_RESERVED))
+		return -EINVAL;
+
+	/* Keep successful votes across retries, including a failed reclaim. */
+	if (qmp->cesta_state == QMP_CESTA_ASLEEP ||
+	    qmp->cesta_state == QMP_CESTA_CLOCKS_OFF) {
+		qmp->cesta_state = QMP_CESTA_CLOCKS_OFF;
+		while (qmp->cesta_vregs_on < qmp->cfg->num_vregs) {
+			i = qmp->cesta_vregs_on;
+			ret = regulator_enable(qmp->vregs[i].consumer);
+			if (ret)
+				return ret;
+			qmp->cesta_vregs_on++;
+		}
+
+		ret = qmp_pcie_drv_clks_on(qmp);
+		if (ret)
+			return ret;
+		qmp->cesta_state = QMP_CESTA_PIPE_PENDING;
+	}
+
+	/* Also cancels a reservation if ENTER did not release the vote. */
+	ret = clk_reclaim(qmp->pipe_clks[0].clk);
+	if (ret)
+		return ret;
+
+	qmp->cesta_state = QMP_CESTA_IDLE;
+	return 0;
+}
+
 /*
  * PCIe DRV: the PHY keeps its registers and stays powered (its GDSC is kept
  * on through the wakeup path) while the link sits in L1.2. No register is
@@ -5950,13 +6094,25 @@ static int qmp_pcie_notify_phystate(struct phy *phy, union phy_notify state)
 	int ret;
 
 	switch (state.pcie_state) {
+	case PHY_PCIE_CESTA_PREPARE:
+		return qmp_pcie_cesta_prepare(qmp);
+	case PHY_PCIE_CESTA_ENTER:
+		return qmp_pcie_cesta_enter(qmp);
+	case PHY_PCIE_CESTA_EXIT:
+		return qmp_pcie_cesta_restore(qmp, false);
+	case PHY_PCIE_CESTA_ABORT:
+		return qmp_pcie_cesta_restore(qmp, true);
 	case PHY_PCIE_DRV_ENTER:
+		if (qmp->cesta_state != QMP_CESTA_IDLE)
+			return -EBUSY;
 		clk_bulk_disable_unprepare(qmp->num_pipe_clks, qmp->pipe_clks);
 		qmp_pcie_drv_clks_off(qmp);
 		regulator_bulk_disable(cfg->num_vregs, qmp->vregs);
 		device_set_wakeup_path(qmp->dev);
 		return 0;
 	case PHY_PCIE_DRV_EXIT:
+		if (qmp->cesta_state != QMP_CESTA_IDLE)
+			return -EBUSY;
 		ret = regulator_bulk_enable(cfg->num_vregs, qmp->vregs);
 		if (ret)
 			return ret;
@@ -5993,7 +6149,7 @@ static int qmp_pcie_vreg_init(struct qmp_pcie *qmp)
 	int num = cfg->num_vregs;
 	int i;
 
-	qmp->vregs = devm_kcalloc(dev, num, sizeof(*qmp->vregs), GFP_KERNEL);
+	qmp->vregs = devm_kzalloc_objs(dev, *qmp->vregs, num);
 	if (!qmp->vregs)
 		return -ENOMEM;
 
@@ -6010,8 +6166,7 @@ static int qmp_pcie_reset_init(struct qmp_pcie *qmp)
 	int i;
 	int ret;
 
-	qmp->resets = devm_kcalloc(dev, cfg->num_resets,
-				   sizeof(*qmp->resets), GFP_KERNEL);
+	qmp->resets = devm_kzalloc_objs(dev, *qmp->resets, cfg->num_resets);
 	if (!qmp->resets)
 		return -ENOMEM;
 
@@ -6036,7 +6191,7 @@ static int qmp_pcie_clk_init(struct qmp_pcie *qmp)
 	int num = ARRAY_SIZE(qmp_pciephy_clk_l);
 	int i;
 
-	qmp->clks = devm_kcalloc(dev, num, sizeof(*qmp->clks), GFP_KERNEL);
+	qmp->clks = devm_kzalloc_objs(dev, *qmp->clks, num);
 	if (!qmp->clks)
 		return -ENOMEM;
 
@@ -6356,7 +6511,7 @@ static int qmp_pcie_probe(struct platform_device *pdev)
 	struct qmp_pcie *qmp;
 	int ret;
 
-	qmp = devm_kzalloc(dev, sizeof(*qmp), GFP_KERNEL);
+	qmp = devm_kzalloc_obj(dev, *qmp);
 	if (!qmp)
 		return -ENOMEM;
 
@@ -6506,6 +6661,9 @@ static const struct of_device_id qmp_pcie_of_match_table[] = {
 	}, {
 		.compatible = "qcom,sdx65-qmp-gen4x2-pcie-phy",
 		.data = &sdx65_qmp_pciephy_cfg,
+	}, {
+		.compatible = "qcom,shikra-qmp-gen2x1-pcie-phy",
+		.data = &shikra_pciephy_cfg,
 	}, {
 		.compatible = "qcom,sm8150-qmp-gen3x1-pcie-phy",
 		.data = &sm8250_qmp_gen3x1_pciephy_cfg,

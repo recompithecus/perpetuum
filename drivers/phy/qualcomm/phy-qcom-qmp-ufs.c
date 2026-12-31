@@ -1267,6 +1267,12 @@ struct qmp_phy_cfg {
 
 	/* true, if PCS block has no separate SW_RESET register */
 	bool no_pcs_sw_reset;
+
+	/* true, if the TX lines are pulled down while the PHY has no power */
+	bool has_tx_pull_down;
+
+	/* true, if PCS SW_RESET is asserted before the calibration tables */
+	bool reset_pcs_first;
 };
 
 struct qmp_ufs {
@@ -1291,30 +1297,6 @@ struct qmp_ufs {
 	u32 mode;
 	u32 submode;
 };
-
-static inline void qphy_setbits(void __iomem *base, u32 offset, u32 val)
-{
-	u32 reg;
-
-	reg = readl(base + offset);
-	reg |= val;
-	writel(reg, base + offset);
-
-	/* ensure that above write is through */
-	readl(base + offset);
-}
-
-static inline void qphy_clrbits(void __iomem *base, u32 offset, u32 val)
-{
-	u32 reg;
-
-	reg = readl(base + offset);
-	reg &= ~val;
-	writel(reg, base + offset);
-
-	/* ensure that above write is through */
-	readl(base + offset);
-}
 
 /* Regulator bulk data with load values for specific configurations */
 static const struct regulator_bulk_data milos_ufsphy_vreg_l[] = {
@@ -1901,6 +1883,8 @@ static const struct qmp_phy_cfg sm8550_ufsphy_cfg = {
 	.vreg_list		= sm8550_ufsphy_vreg_l,
 	.num_vregs		= ARRAY_SIZE(sm8550_ufsphy_vreg_l),
 	.regs			= ufsphy_v6_regs_layout,
+	.has_tx_pull_down	= true,
+	.reset_pcs_first	= true,
 };
 
 static const struct qmp_phy_cfg sm8650_ufsphy_cfg = {
@@ -2164,6 +2148,28 @@ static void qmp_ufs_init_registers(struct qmp_ufs *qmp, const struct qmp_phy_cfg
 		qmp_ufs_init_all(qmp, &cfg->tbls_hs_b);
 }
 
+/*
+ * With this bit the receiver pulls the TX lines down. The vendor's driver sets
+ * it before the analog supplies go, and clears it when the clocks are back.
+ */
+static void qmp_ufs_tx_pull_down(struct qmp_ufs *qmp, bool enable)
+{
+	const struct qmp_phy_cfg *cfg = qmp->cfg;
+
+	if (!cfg->has_tx_pull_down)
+		return;
+
+	if (enable) {
+		qphy_setbits(qmp->rx, QSERDES_UFS_V6_RX_INTERFACE_MODE, BIT(6));
+		if (cfg->lanes >= 2)
+			qphy_setbits(qmp->rx2, QSERDES_UFS_V6_RX_INTERFACE_MODE, BIT(6));
+	} else {
+		qphy_clrbits(qmp->rx, QSERDES_UFS_V6_RX_INTERFACE_MODE, BIT(6));
+		if (cfg->lanes >= 2)
+			qphy_clrbits(qmp->rx2, QSERDES_UFS_V6_RX_INTERFACE_MODE, BIT(6));
+	}
+}
+
 static int qmp_ufs_power_on(struct phy *phy)
 {
 	struct qmp_ufs *qmp = phy_get_drvdata(phy);
@@ -2181,6 +2187,7 @@ static int qmp_ufs_power_on(struct phy *phy)
 	if (ret)
 		goto err_disable_regulators;
 
+	qmp_ufs_tx_pull_down(qmp, false);
 	qphy_setbits(pcs, cfg->regs[QPHY_PCS_POWER_DOWN_CONTROL], SW_PWRDN);
 	return 0;
 
@@ -2201,6 +2208,10 @@ static int qmp_ufs_phy_calibrate(struct phy *phy)
 	ret = reset_control_assert(qmp->ufs_reset);
 	if (ret)
 		return ret;
+
+	/* The read back in qphy_setbits() orders this before the tables. */
+	if (cfg->reset_pcs_first)
+		qphy_setbits(pcs, cfg->regs[QPHY_SW_RESET], SW_RESET);
 
 	qmp_ufs_init_registers(qmp, cfg);
 
@@ -2234,6 +2245,7 @@ static int qmp_ufs_power_off(struct phy *phy)
 	/* Put PHY into POWER DOWN state: active low */
 	qphy_clrbits(qmp->pcs, cfg->regs[QPHY_PCS_POWER_DOWN_CONTROL],
 			SW_PWRDN);
+	qmp_ufs_tx_pull_down(qmp, true);
 
 	clk_bulk_disable_unprepare(qmp->num_clks, qmp->clks);
 
@@ -2322,9 +2334,8 @@ static int qmp_ufs_register_clocks(struct qmp_ufs *qmp, struct device_node *np)
 	char name[64];
 	int ret;
 
-	clk_data = devm_kzalloc(qmp->dev,
-				struct_size(clk_data, hws, UFS_SYMBOL_CLOCKS),
-				GFP_KERNEL);
+	clk_data = devm_kzalloc_flex(qmp->dev, *clk_data, hws,
+				     UFS_SYMBOL_CLOCKS);
 	if (!clk_data)
 		return -ENOMEM;
 
@@ -2444,7 +2455,7 @@ static int qmp_ufs_probe(struct platform_device *pdev)
 	struct qmp_ufs *qmp;
 	int ret;
 
-	qmp = devm_kzalloc(dev, sizeof(*qmp), GFP_KERNEL);
+	qmp = devm_kzalloc_obj(dev, *qmp);
 	if (!qmp)
 		return -ENOMEM;
 

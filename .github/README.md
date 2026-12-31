@@ -13,27 +13,46 @@ Each release has its own branch, `perpetua/v<version>`: the upstream tag
 
 ## Devices
 
-| Codename     | Device                      | SoC                         |
-|--------------|-----------------------------|-----------------------------|
-| `aston`      | OnePlus 12R                 | Qualcomm SM8550             |
-| `barbet`     | Google Pixel 5a             | Qualcomm SM7250             |
-| `erhai`      | OnePlus Pad 3               | Qualcomm SM8750             |
-| `gts7xllite` | Samsung Galaxy Tab S7 FE 5G | Qualcomm SM7225             |
-| `iceland`    | OnePlus Pad 4               | Qualcomm Kaanapali (SM8850) |
-| `ivan`       | OnePlus Nord CE 2 5G        | MediaTek MT6877             |
-| `lavender`   | Xiaomi Redmi Note 7         | Qualcomm SDM660             |
-| `nx809j`     | Nubia RedMagic 11 Pro       | Qualcomm Kaanapali (SM8850) |
-| `oriole`     | Google Pixel 6              | Google Tensor (GS101)       |
-| `p3mini`     | DOOGEE T20 Mini             | Unisoc UMS9230              |
-| `pong`       | Nothing Phone (2)           | Qualcomm SM8475             |
-| `pudding`    | Xiaomi 17                   | Qualcomm Kaanapali (SM8850) |
-| `roadstr`    | Motorola Edge 70            | Qualcomm Eliza              |
-| `rtwo`       | Motorola Edge 40 Pro        | Qualcomm SM8550             |
-| `tb373fu`    | Lenovo Idea Tab Pro         | MediaTek MT6897             |
+| Codename        | Device                      | SoC                         |
+|-----------------|-----------------------------|-----------------------------|
+| `aston`         | OnePlus 12R                 | Qualcomm SM8550             |
+| `barbet`        | Google Pixel 5a             | Qualcomm SM7250             |
+| `dodge`         | OnePlus 13                  | Qualcomm SM8750             |
+| `erhai`         | OnePlus Pad 3               | Qualcomm SM8750             |
+| `gts7xllite`    | Samsung Galaxy Tab S7 FE 5G | Qualcomm SM7225             |
+| `gts9uwifi`     | Samsung Galaxy Tab S9 Ultra | Qualcomm SM8550             |
+| `iceland`       | OnePlus Pad 4               | Qualcomm Kaanapali (SM8850) |
+| `instantnoodle` | OnePlus 8                   | Qualcomm SM8250             |
+| `ivan`          | OnePlus Nord CE 2 5G        | MediaTek MT6877             |
+| `lavender`      | Xiaomi Redmi Note 7         | Qualcomm SDM660             |
+| `nx809j`        | Nubia RedMagic 11 Pro       | Qualcomm Kaanapali (SM8850) |
+| `oriole`        | Google Pixel 6              | Google Tensor (GS101)       |
+| `p3mini`        | DOOGEE T20 Mini             | Unisoc UMS9230              |
+| `pong`          | Nothing Phone (2)           | Qualcomm SM8475             |
+| `pudding`       | Xiaomi 17                   | Qualcomm Kaanapali (SM8850) |
+| `roadstr`       | Motorola Edge 70            | Qualcomm Eliza              |
+| `rtwo`          | Motorola Edge 40 Pro        | Qualcomm SM8550             |
+| `tb373fu`       | Lenovo Idea Tab Pro         | MediaTek MT6897             |
 
 Every device has its own build: its own kernel image, with its own device tree
 built in, and its own configuration. `devices/<codename>/` holds each device,
 and [devices/README](../devices/README) describes the layout.
+
+### Hardening
+
+The kernel's own defences, such as bounds checks on copies and a hardened heap,
+are optional for each device: `hardening=yes` in `devices/<codename>/device`.
+Leave them off during a bring-up. Once a device works and people use it every
+day, we recommend turning them on; its maintainer decides.
+[devices/README](../devices/README) says what they do and how to try them.
+
+### On a new release
+
+We merge each new Linux release and test it on the devices we have here. For
+every other device the merge is made with care, but we neither build nor test
+it: the device's maintainer builds it, tests it and sends what needs fixing.
+Until a maintainer has confirmed a device on the new branch, use the previous
+one. Images are released only for devices tested on that release.
 
 ## Building
 
@@ -41,7 +60,7 @@ Perpetua builds like any arm64 kernel, with LLVM or a GCC cross compiler
 ([requirements](../Documentation/process/changes.rst)). For the OnePlus Pad 4:
 
 ```sh
-git clone -b perpetua/v7.3 https://github.com/denialwm/linux-perpetua.git
+git clone -b perpetua/v7.4 https://github.com/denialwm/linux-perpetua.git
 cd linux-perpetua
 ARCH=arm64 LLVM=1 devices/config iceland ../build-iceland
 make ARCH=arm64 LLVM=1 O=../build-iceland Image modules

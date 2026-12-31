@@ -37,7 +37,9 @@
  * https://www.ti.com/product/bq27441-g1
  * https://www.ti.com/product/bq27621-g1
  * https://www.ti.com/product/bq27z561
+ * https://www.ti.com/product/bq27z746
  * https://www.ti.com/product/bq28z610
+ * https://www.ti.com/product/bq28z620
  * https://www.ti.com/product/bq34z100-g1
  * https://www.ti.com/product/bq78z100
  */
@@ -502,6 +504,7 @@ static u8
 		[BQ27XXX_REG_AP] = 0x22,
 		BQ27XXX_DM_REG_ROWS,
 	},
+#define bq27z746_regs bq27z561_regs
 	bq28z610_regs[BQ27XXX_REG_MAX] = {
 		[BQ27XXX_REG_CTRL] = 0x00,
 		[BQ27XXX_REG_TEMP] = 0x06,
@@ -523,6 +526,7 @@ static u8
 		[BQ27XXX_REG_AP] = 0x22,
 		BQ27XXX_DM_REG_ROWS,
 	},
+#define bq28z620_regs bq28z610_regs
 	bq34z100_regs[BQ27XXX_REG_MAX] = {
 		[BQ27XXX_REG_CTRL] = 0x00,
 		[BQ27XXX_REG_TEMP] = 0x0c,
@@ -837,6 +841,8 @@ static enum power_supply_property bq27z561_props[] = {
 	POWER_SUPPLY_PROP_MANUFACTURER,
 };
 
+#define bq27z746_props bq27z561_props
+
 static enum power_supply_property bq28z610_props[] = {
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_PRESENT,
@@ -856,6 +862,8 @@ static enum power_supply_property bq28z610_props[] = {
 	POWER_SUPPLY_PROP_HEALTH,
 	POWER_SUPPLY_PROP_MANUFACTURER,
 };
+
+#define bq28z620_props bq28z610_props
 
 static enum power_supply_property bq34z100_props[] = {
 	POWER_SUPPLY_PROP_STATUS,
@@ -995,7 +1003,9 @@ static struct bq27xxx_dm_reg bq27621_dm_regs[] = {
 #endif
 
 #define bq27z561_dm_regs NULL
+#define bq27z746_dm_regs NULL
 #define bq28z610_dm_regs NULL
+#define bq28z620_dm_regs NULL
 #define bq34z100_dm_regs NULL
 #define bq78z100_dm_regs NULL
 
@@ -1053,7 +1063,9 @@ static struct {
 	[BQ27441]   = BQ27XXX_DATA(bq27441,   0x80008000, BQ27XXX_O_UTOT | BQ27XXX_O_CFGUP | BQ27XXX_O_RAM),
 	[BQ27621]   = BQ27XXX_DATA(bq27621,   0x80008000, BQ27XXX_O_UTOT | BQ27XXX_O_CFGUP | BQ27XXX_O_RAM),
 	[BQ27Z561]  = BQ27XXX_DATA(bq27z561,  0         , BQ27Z561_O_BITS),
+	[BQ27Z746]  = BQ27XXX_DATA(bq27z746,  0         , BQ27Z561_O_BITS),
 	[BQ28Z610]  = BQ27XXX_DATA(bq28z610,  0         , BQ27Z561_O_BITS),
+	[BQ28Z620]  = BQ27XXX_DATA(bq28z620,  0         , BQ27Z561_O_BITS),
 	[BQ34Z100]  = BQ27XXX_DATA(bq34z100,  0         , BQ27XXX_O_OTDC | BQ27XXX_O_SOC_SI | \
 							  BQ27XXX_O_HAS_CI | BQ27XXX_O_MUL_CHEM),
 	[BQ78Z100]  = BQ27XXX_DATA(bq78z100,  0         , BQ27Z561_O_BITS),
@@ -1854,6 +1866,12 @@ static bool bq27xxx_battery_is_full(struct bq27xxx_device_info *di, int flags)
 }
 
 /*
+ * How long the current is watched after a charger came or went, and how often
+ */
+#define BQ27XXX_SETTLE_TIME	(15 * HZ)
+#define BQ27XXX_SETTLE_POLL	(HZ / 2)
+
+/*
  * Return the battery average current in µA and the status
  * Note that current can be negative signed as well
  * Or 0 if something fails.
@@ -1902,10 +1920,17 @@ static int bq27xxx_battery_current_and_status(
 	if (val_status) {
 		if (bq27xxx_battery_is_full(di, flags))
 			val_status->intval = POWER_SUPPLY_STATUS_FULL;
-		else if (curr > 0)
-			val_status->intval = POWER_SUPPLY_STATUS_CHARGING;
 		else if (curr < 0)
 			val_status->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+		else if (!power_supply_am_i_supplied(di->bat))
+			/*
+			 * The average stays positive for many seconds after
+			 * the charger is gone. An error means that no charger
+			 * is known, and only the current tells.
+			 */
+			val_status->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+		else if (curr > 0)
+			val_status->intval = POWER_SUPPLY_STATUS_CHARGING;
 		else
 			val_status->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
 	}
@@ -1913,11 +1938,25 @@ static int bq27xxx_battery_current_and_status(
 	return 0;
 }
 
+/*
+ * A charger that has just come starts to charge after a while, and the average
+ * current follows later still. Nothing reports that, so look for it.
+ */
+static bool bq27xxx_battery_awaits_charge(struct bq27xxx_device_info *di,
+					  int status)
+{
+	return (status == POWER_SUPPLY_STATUS_DISCHARGING ||
+		status == POWER_SUPPLY_STATUS_NOT_CHARGING) &&
+	       time_before(jiffies, READ_ONCE(di->settle_until)) &&
+	       power_supply_am_i_supplied(di->bat) > 0;
+}
+
 static void bq27xxx_battery_update_unlocked(struct bq27xxx_device_info *di)
 {
 	union power_supply_propval status = di->last_status;
 	struct bq27xxx_reg_cache cache = {0, };
 	bool has_singe_flag = di->opts & BQ27XXX_O_ZERO;
+	bool awaits_charge = false;
 
 	cache.flags = bq27xxx_read(di, BQ27XXX_REG_FLAGS, has_singe_flag);
 	if (di->chip == BQ27000 && (cache.flags & 0xff) == 0xff)
@@ -1929,8 +1968,10 @@ static void bq27xxx_battery_update_unlocked(struct bq27xxx_device_info *di)
 		 * On gauges with signed current reporting the current must be
 		 * checked to detect charging <-> discharging status changes.
 		 */
-		if (!(di->opts & BQ27XXX_O_ZERO))
+		if (!(di->opts & BQ27XXX_O_ZERO)) {
 			bq27xxx_battery_current_and_status(di, NULL, &status, &cache);
+			awaits_charge = bq27xxx_battery_awaits_charge(di, status.intval);
+		}
 	}
 
 	if ((di->cache.capacity != cache.capacity) ||
@@ -1945,7 +1986,12 @@ static void bq27xxx_battery_update_unlocked(struct bq27xxx_device_info *di)
 
 	di->last_update = jiffies;
 
-	if (!di->removed && poll_interval > 0)
+	if (di->removed)
+		return;
+
+	if (awaits_charge)
+		mod_delayed_work(system_percpu_wq, &di->work, BQ27XXX_SETTLE_POLL);
+	else if (poll_interval > 0)
 		mod_delayed_work(system_percpu_wq, &di->work, poll_interval * HZ);
 }
 
@@ -2221,6 +2267,8 @@ static void bq27xxx_external_power_changed(struct power_supply *psy)
 {
 	struct bq27xxx_device_info *di = power_supply_get_drvdata(psy);
 
+	WRITE_ONCE(di->settle_until, jiffies + BQ27XXX_SETTLE_TIME);
+
 	/* After charger plug in/out wait 0.5s for things to stabilize */
 	mod_delayed_work(system_percpu_wq, &di->work, HZ / 2);
 }
@@ -2239,12 +2287,13 @@ int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
 	if (ret)
 		return ret;
 
+	di->settle_until = jiffies;
 	di->regs       = bq27xxx_chip_data[di->chip].regs;
 	di->unseal_key = bq27xxx_chip_data[di->chip].unseal_key;
 	di->dm_regs    = bq27xxx_chip_data[di->chip].dm_regs;
 	di->opts       = bq27xxx_chip_data[di->chip].opts;
 
-	psy_desc = devm_kzalloc(di->dev, sizeof(*psy_desc), GFP_KERNEL);
+	psy_desc = devm_kzalloc_obj(di->dev, *psy_desc);
 	if (!psy_desc)
 		return -ENOMEM;
 

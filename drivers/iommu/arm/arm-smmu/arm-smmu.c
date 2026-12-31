@@ -186,7 +186,7 @@ static int arm_smmu_register_legacy_master(struct device *dev,
 	if (err)
 		return err;
 
-	sids = kcalloc(it.cur_count, sizeof(*sids), GFP_KERNEL);
+	sids = kzalloc_objs(*sids, it.cur_count);
 	if (!sids)
 		return -ENOMEM;
 
@@ -286,6 +286,16 @@ static void arm_smmu_tlb_inv_range_s1(unsigned long iova, size_t size,
 	struct arm_smmu_cfg *cfg = &smmu_domain->cfg;
 	int idx = cfg->cbndx;
 
+	/*
+	 * Override the step granule with the minimum supported page size.
+	 * Placed here (rather than in tlb_add_page alone) to cover both
+	 * TLBIVAL and TLBIVA paths.
+	 */
+	if (cfg->force_min_tlbival_granule) {
+		WARN_ON_ONCE(!smmu_domain->domain.pgsize_bitmap);
+		granule = 1UL << __ffs(smmu_domain->domain.pgsize_bitmap);
+	}
+
 	if (smmu->features & ARM_SMMU_FEAT_COHERENT_WALK)
 		wmb();
 
@@ -345,6 +355,16 @@ static void arm_smmu_tlb_add_page_s1(struct iommu_iotlb_gather *gather,
 				     unsigned long iova, size_t granule,
 				     void *cookie)
 {
+	struct arm_smmu_domain *smmu_domain = cookie;
+
+	/* Like TLBIVMID for stage 2 on SMMUv1: fire early, sync later */
+	if (smmu_domain->cfg.flush_leaf_prefer_tlbiasid) {
+		wmb();
+		arm_smmu_cb_write(smmu_domain->smmu, smmu_domain->cfg.cbndx,
+				  ARM_SMMU_CB_S1_TLBIASID, smmu_domain->cfg.asid);
+		return;
+	}
+
 	arm_smmu_tlb_inv_range_s1(iova, granule, granule, cookie,
 				  ARM_SMMU_CB_S1_TLBIVAL);
 }
@@ -1877,8 +1897,7 @@ static int arm_smmu_device_cfg_probe(struct arm_smmu_device *smmu)
 		}
 
 		/* Zero-initialised to mark as invalid */
-		smmu->smrs = devm_kcalloc(smmu->dev, size, sizeof(*smmu->smrs),
-					  GFP_KERNEL);
+		smmu->smrs = devm_kzalloc_objs(smmu->dev, *smmu->smrs, size);
 		if (!smmu->smrs)
 			return -ENOMEM;
 
@@ -1886,8 +1905,7 @@ static int arm_smmu_device_cfg_probe(struct arm_smmu_device *smmu)
 			   "\tstream matching with %u register groups", size);
 	}
 	/* s2cr->type == 0 means translation, so initialise explicitly */
-	smmu->s2crs = devm_kmalloc_array(smmu->dev, size, sizeof(*smmu->s2crs),
-					 GFP_KERNEL);
+	smmu->s2crs = devm_kmalloc_objs(smmu->dev, *smmu->s2crs, size);
 	if (!smmu->s2crs)
 		return -ENOMEM;
 	for (i = 0; i < size; i++)
@@ -1925,8 +1943,8 @@ static int arm_smmu_device_cfg_probe(struct arm_smmu_device *smmu)
 	}
 	dev_notice(smmu->dev, "\t%u context banks (%u stage-2 only)\n",
 		   smmu->num_context_banks, smmu->num_s2_context_banks);
-	smmu->cbs = devm_kcalloc(smmu->dev, smmu->num_context_banks,
-				 sizeof(*smmu->cbs), GFP_KERNEL);
+	smmu->cbs = devm_kzalloc_objs(smmu->dev, *smmu->cbs,
+				      smmu->num_context_banks);
 	if (!smmu->cbs)
 		return -ENOMEM;
 
@@ -2186,7 +2204,7 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 	u32 global_irqs, pmu_irqs;
 	irqreturn_t (*global_fault)(int irq, void *dev);
 
-	smmu = devm_kzalloc(dev, sizeof(*smmu), GFP_KERNEL);
+	smmu = devm_kzalloc_obj(dev, *smmu);
 	if (!smmu) {
 		dev_err(dev, "failed to allocate arm_smmu_device\n");
 		return -ENOMEM;
@@ -2223,8 +2241,7 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 				"found %d interrupts but expected at least %d\n",
 				num_irqs, global_irqs + pmu_irqs + 1);
 
-	smmu->irqs = devm_kcalloc(dev, smmu->num_context_irqs,
-				  sizeof(*smmu->irqs), GFP_KERNEL);
+	smmu->irqs = devm_kzalloc_objs(dev, *smmu->irqs, smmu->num_context_irqs);
 	if (!smmu->irqs)
 		return dev_err_probe(dev, -ENOMEM, "failed to allocate %d irqs\n",
 				     smmu->num_context_irqs);

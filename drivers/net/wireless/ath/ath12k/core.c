@@ -162,6 +162,95 @@ static int ath12k_core_continue_suspend_resume(struct ath12k_base *ab)
 	return 1;
 }
 
+/*
+ * A host that keeps the link through every suspend (the PCIe state manager on
+ * Kaanapali) cannot have the chip powered down underneath it, so with the
+ * device stopped the firmware is still put into WoW, without wakeup events,
+ * and MHI is suspended, as the vendor host driver does.
+ */
+static bool ath12k_core_keep_fw(struct ath12k_base *ab)
+{
+	return ab->hif.bus == ATH12K_BUS_PCI && ab->suspend_keeps_link_always;
+}
+
+/* single_pdev_only chips only, see ath12k_core_continue_suspend_resume() */
+static int ath12k_core_suspend_wow(struct ath12k_base *ab)
+{
+	struct ath12k *ar = ab->pdevs[0].ar;
+	struct wiphy *wiphy = ath12k_ar_to_hw(ar)->wiphy;
+	int ret;
+
+	if (ath12k_core_reset_pending(ab))
+		return -EBUSY;
+
+	/* The reset failed, no firmware is left to suspend */
+	if (test_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags))
+		return 0;
+
+	wiphy_lock(wiphy);
+
+	ret = ath12k_mac_wait_tx_complete(ar);
+	if (ret) {
+		ath12k_warn(ab, "failed to wait tx complete: %d\n", ret);
+		goto out;
+	}
+
+	ret = ath12k_wow_enable(ar);
+	if (ret) {
+		ath12k_warn(ab, "failed to enable wow during suspend: %d\n", ret);
+		goto out;
+	}
+
+	ath12k_hif_irq_disable(ab);
+	ath12k_hif_ce_irq_disable(ab);
+
+	ret = ath12k_hif_suspend(ab);
+	if (ret) {
+		ath12k_warn(ab, "failed to suspend hif: %d\n", ret);
+		ath12k_hif_ce_irq_enable(ab);
+		ath12k_hif_irq_enable(ab);
+		ath12k_wow_wakeup(ar);
+	}
+
+out:
+	wiphy_unlock(wiphy);
+
+	return ret;
+}
+
+static int ath12k_core_resume_wow(struct ath12k_base *ab)
+{
+	struct ath12k *ar = ab->pdevs[0].ar;
+	int ret;
+
+	/* The firmware crashed while suspended, the reset starts it again */
+	if (test_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags))
+		return 0;
+
+	ret = ath12k_hif_resume(ab);
+	if (ret) {
+		ath12k_warn(ab, "failed to resume hif: %d\n", ret);
+		goto reset;
+	}
+
+	ath12k_hif_ce_irq_enable(ab);
+	ath12k_hif_irq_enable(ab);
+
+	ret = ath12k_wow_wakeup(ar);
+	if (ret) {
+		ath12k_warn(ab, "failed to wake up from wow: %d\n", ret);
+		goto reset;
+	}
+
+	return 0;
+
+reset:
+	if (!test_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags))
+		ath12k_core_queue_reset(ab);
+
+	return ret;
+}
+
 int ath12k_core_suspend(struct ath12k_base *ab)
 {
 	struct ath12k *ar;
@@ -170,6 +259,9 @@ int ath12k_core_suspend(struct ath12k_base *ab)
 	ret = ath12k_core_continue_suspend_resume(ab);
 	if (ret <= 0)
 		return ret;
+
+	if (ath12k_core_keep_fw(ab))
+		return ath12k_core_suspend_wow(ab);
 
 	for (i = 0; i < ab->num_radios; i++) {
 		ar = ab->pdevs[i].ar;
@@ -213,6 +305,9 @@ int ath12k_core_suspend_late(struct ath12k_base *ab)
 	if (ret <= 0)
 		return ret;
 
+	if (ath12k_core_keep_fw(ab))
+		return 0;
+
 	ath12k_acpi_stop(ab);
 
 	ath12k_hif_irq_disable(ab);
@@ -220,15 +315,30 @@ int ath12k_core_suspend_late(struct ath12k_base *ab)
 
 	ath12k_hif_power_down(ab, true);
 
+	/*
+	 * No interface is up: the firmware is off, not in wake-on-WLAN, whatever
+	 * triggers are configured. Say so, or a host that keeps the link of a
+	 * device that can wake the system hands over a link with nothing on the
+	 * other end, and the chip is gone after resume.
+	 */
+	ab->suspend_wakeup = device_may_wakeup(ab->dev);
+	if (ab->suspend_wakeup)
+		device_set_wakeup_enable(ab->dev, false);
+
 	return 0;
 }
 EXPORT_SYMBOL(ath12k_core_suspend_late);
 
-/* Suspended into wake-on-WLAN: the firmware keeps running, MHI is in M3. */
+/* Suspended into wake-on-WLAN: the firmware keeps running, MHI is suspended. */
 bool ath12k_core_wow_suspended(struct ath12k_base *ab)
 {
-	return ab->hw_params->supports_suspend &&
-	       ath12k_core_continue_suspend_resume(ab) == 0;
+	struct ath12k *ar = ab->pdevs[0].ar;
+
+	if (!ab->hw_params->supports_suspend || !ar || !ar->ah)
+		return false;
+
+	return ath12k_core_continue_suspend_resume(ab) == 0 ||
+	       ath12k_core_keep_fw(ab);
 }
 EXPORT_SYMBOL(ath12k_core_wow_suspended);
 
@@ -239,6 +349,14 @@ int ath12k_core_resume_early(struct ath12k_base *ab)
 	ret = ath12k_core_continue_suspend_resume(ab);
 	if (ret <= 0)
 		return ret;
+
+	if (ath12k_core_keep_fw(ab))
+		return 0;
+
+	if (ab->suspend_wakeup) {
+		device_set_wakeup_enable(ab->dev, true);
+		ab->suspend_wakeup = false;
+	}
 
 	reinit_completion(&ab->restart_completed);
 	WRITE_ONCE(ab->resuming, true);
@@ -315,6 +433,9 @@ int ath12k_core_resume(struct ath12k_base *ab)
 	ret = ath12k_core_continue_suspend_resume(ab);
 	if (ret <= 0)
 		return ret;
+
+	if (ath12k_core_keep_fw(ab))
+		return ath12k_core_resume_wow(ab);
 
 	time_left = wait_for_completion_timeout(&ab->restart_completed,
 						ATH12K_RESET_TIMEOUT_HZ);
@@ -904,6 +1025,29 @@ int ath12k_core_check_smbios(struct ath12k_base *ab)
 	return 0;
 }
 
+int ath12k_core_check_dt(struct ath12k_base *ab)
+{
+	size_t max_len = sizeof(ab->qmi.target.bdf_ext);
+	const char *variant = NULL;
+	struct device_node *node;
+
+	node = ab->dev->of_node;
+	if (!node)
+		return -ENOENT;
+
+	of_property_read_string(node, "qcom,calibration-variant",
+				&variant);
+	if (!variant)
+		return -ENODATA;
+
+	if (strscpy(ab->qmi.target.bdf_ext, variant, max_len) < 0)
+		ath12k_dbg(ab, ATH12K_DBG_BOOT,
+			   "bdf variant string is longer than the buffer can accommodate (variant: %s)\n",
+			   variant);
+
+	return 0;
+}
+
 static int ath12k_core_soc_create(struct ath12k_base *ab)
 {
 	int ret;
@@ -1413,7 +1557,15 @@ static void ath12k_core_trigger_partner(struct ath12k_base *ab)
 int ath12k_core_qmi_firmware_ready(struct ath12k_base *ab)
 {
 	struct ath12k_hw_group *ag = ath12k_ab_to_ag(ab);
-	int ret, i;
+	int ret, i, gen;
+
+	/* firmware instance this bring-up belongs to */
+	gen = atomic_read(&ab->fw_generation);
+
+	if (!ab->hal.srng_config) {
+		ath12k_err(ab, "hal is not initialised, refusing firmware bring-up\n");
+		return -EINVAL;
+	}
 
 	ret = ath12k_core_start_firmware(ab, ab->fw_mode);
 	if (ret) {
@@ -1479,7 +1631,12 @@ err_deinit:
 	mutex_unlock(&ag->mutex);
 
 err_firmware_stop:
-	ath12k_qmi_firmware_stop(ab);
+	/* A crash mid bring-up swapped the target; do not stop the new instance. */
+	if (atomic_read(&ab->fw_generation) != gen)
+		ath12k_warn(ab, "firmware restarted during bring-up (gen %d -> %d), not stopping the new instance\n",
+			    gen, atomic_read(&ab->fw_generation));
+	else
+		ath12k_qmi_firmware_stop(ab);
 
 exit:
 	return ret;
@@ -1510,16 +1667,18 @@ static int ath12k_core_reconfigure_on_crash(struct ath12k_base *ab)
 	clear_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
 
 	ret = ath12k_core_qmi_firmware_ready(ab);
-	if (ret)
-		goto err_hal_srng_deinit;
+	if (ret) {
+		/* Keep the HAL: the next FW_READY retries through ath12k_ce_init_pipes(),
+		 * which needs it.
+		 */
+		ath12k_warn(ab, "crash recovery failed, keeping hal for retry: %d\n",
+			    ret);
+		return ret;
+	}
 
 	clear_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags);
 
 	return 0;
-
-err_hal_srng_deinit:
-	ath12k_hal_srng_deinit(ab);
-	return ret;
 }
 
 static void ath12k_rfkill_work(struct work_struct *work)
@@ -1776,6 +1935,29 @@ static void ath12k_core_restart(struct work_struct *work)
 
 exit_restart:
 	complete(&ab->restart_completed);
+}
+
+/* Reset a firmware that crashed or no longer answers, and restart mac80211 */
+void ath12k_core_queue_reset(struct ath12k_base *ab)
+{
+	if (test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags))
+		return;
+
+	WRITE_ONCE(ab->reset_queued, jiffies);
+	set_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
+	set_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags);
+	queue_work(ab->workqueue_aux, &ab->reset_work);
+}
+
+/*
+ * The system must not suspend halfway through a reset, but a reset that does
+ * not finish must not keep it awake either.
+ */
+bool ath12k_core_reset_pending(struct ath12k_base *ab)
+{
+	return test_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags) &&
+	       time_before(jiffies, READ_ONCE(ab->reset_queued) +
+				    ATH12K_RESET_TIMEOUT_HZ);
 }
 
 static void ath12k_core_reset(struct work_struct *work)

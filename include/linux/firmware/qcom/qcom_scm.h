@@ -64,35 +64,6 @@ bool qcom_scm_is_available(void);
 int qcom_scm_set_cold_boot_addr(void *entry);
 int qcom_scm_set_warm_boot_addr(void *entry);
 void qcom_scm_cpu_power_down(u32 flags);
-int qcom_scm_set_remote_state(u32 state, u32 id);
-
-struct qcom_scm_pas_context {
-	struct device *dev;
-	u32 pas_id;
-	phys_addr_t mem_phys;
-	size_t mem_size;
-	void *ptr;
-	dma_addr_t phys;
-	ssize_t size;
-	bool use_tzmem;
-};
-
-struct qcom_scm_pas_context *devm_qcom_scm_pas_context_alloc(struct device *dev,
-							     u32 pas_id,
-							     phys_addr_t mem_phys,
-							     size_t mem_size);
-int qcom_scm_pas_init_image(u32 pas_id, const void *metadata, size_t size,
-			    struct qcom_scm_pas_context *ctx);
-void qcom_scm_pas_metadata_release(struct qcom_scm_pas_context *ctx);
-int qcom_scm_pas_mem_setup(u32 pas_id, phys_addr_t addr, phys_addr_t size);
-int qcom_scm_pas_auth_and_reset(u32 pas_id);
-int qcom_scm_pas_shutdown(u32 pas_id);
-bool qcom_scm_pas_supported(u32 pas_id);
-struct resource_table *qcom_scm_pas_get_rsc_table(struct qcom_scm_pas_context *ctx,
-						  void *input_rt, size_t input_rt_size,
-						  size_t *output_rt_size);
-
-int qcom_scm_pas_prepare_and_auth_reset(struct qcom_scm_pas_context *ctx);
 
 int qcom_scm_io_readl(phys_addr_t addr, unsigned int *val);
 int qcom_scm_io_writel(phys_addr_t addr, unsigned int val);
@@ -182,7 +153,8 @@ int qcom_scm_qseecom_listener_register(u32 listener_id, void *buf, size_t size);
 int qcom_scm_qseecom_listener_unregister(u32 listener_id);
 int qcom_scm_qseecom_app_start(const void *img, size_t mdt_len, size_t img_len,
 			       u32 *app_id, qcom_scm_qseecom_listener_cb cb, void *ctx);
-int qcom_scm_qseecom_app_shutdown(u32 app_id);
+int qcom_scm_qseecom_app_shutdown(u32 app_id, qcom_scm_qseecom_listener_cb cb,
+				  void *ctx);
 
 #else /* CONFIG_QCOM_QSEECOM */
 
@@ -233,7 +205,9 @@ static inline int qcom_scm_qseecom_app_start(const void *img, size_t mdt_len,
 	return -EINVAL;
 }
 
-static inline int qcom_scm_qseecom_app_shutdown(u32 app_id)
+static inline int qcom_scm_qseecom_app_shutdown(u32 app_id,
+						qcom_scm_qseecom_listener_cb cb,
+						void *ctx)
 {
 	return -EINVAL;
 }
@@ -245,5 +219,6 @@ int qcom_scm_qtee_invoke_smc(phys_addr_t inbuf, size_t inbuf_size,
 			     u64 *result, u64 *response_type);
 int qcom_scm_qtee_callback_response(phys_addr_t buf, size_t buf_size,
 				    u64 *result, u64 *response_type);
+bool qcom_scm_qtee_is_legacy(void);
 
 #endif

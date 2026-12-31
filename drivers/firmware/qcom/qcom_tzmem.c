@@ -50,7 +50,7 @@ static struct device *qcom_tzmem_dev;
 static RADIX_TREE(qcom_tzmem_chunks, GFP_ATOMIC);
 static DEFINE_SPINLOCK(qcom_tzmem_chunks_lock);
 
-#if IS_ENABLED(CONFIG_QCOM_TZMEM_MODE_GENERIC)
+#ifndef CONFIG_QCOM_TZMEM_MODE_SHMBRIDGE
 
 static int qcom_tzmem_init(void)
 {
@@ -62,12 +62,12 @@ static int qcom_tzmem_init_area(struct qcom_tzmem_area *area)
 	return 0;
 }
 
-static void qcom_tzmem_cleanup_area(struct qcom_tzmem_area *area)
+static int qcom_tzmem_cleanup_area(struct qcom_tzmem_area *area)
 {
-
+	return 0;
 }
 
-#elif IS_ENABLED(CONFIG_QCOM_TZMEM_MODE_SHMBRIDGE)
+#else
 
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/of.h>
@@ -82,6 +82,7 @@ static const char *const qcom_tzmem_blacklist[] = {
 	"qcom,sc8180x",
 	"qcom,sdm670", /* failure in GPU firmware loading */
 	"qcom,sdm845", /* reset in rmtfs memory assignment */
+	"qcom,sm7125", /* hang in rmtfs memory assignment */
 	"qcom,sm7150", /* reset in rmtfs memory assignment */
 	"qcom,sm8150", /* reset in rmtfs memory assignment */
 	NULL
@@ -157,11 +158,23 @@ EXPORT_SYMBOL_GPL(qcom_tzmem_shm_bridge_create);
  * On platforms that support SHM bridge, this function deletes the SHM bridge
  * for the given memory region. The handle must be the same as the one
  * returned by qcom_tzmem_shm_bridge_create().
+ *
+ * Return: On success, returns 0; on failure, returns < 0.
  */
-void qcom_tzmem_shm_bridge_delete(u64 handle)
+int qcom_tzmem_shm_bridge_delete(u64 handle)
 {
-	if (qcom_tzmem_using_shm_bridge)
-		qcom_scm_shm_bridge_delete(handle);
+	int ret;
+
+	if (!qcom_tzmem_using_shm_bridge)
+		return 0;
+
+	ret = qcom_scm_shm_bridge_delete(handle);
+	if (ret)
+		dev_err(qcom_tzmem_dev,
+			"SHM Bridge delete failed: ret %d handle %llu\n",
+			ret, handle);
+
+	return ret;
 }
 EXPORT_SYMBOL_GPL(qcom_tzmem_shm_bridge_delete);
 
@@ -182,12 +195,15 @@ static int qcom_tzmem_init_area(struct qcom_tzmem_area *area)
 	return 0;
 }
 
-static void qcom_tzmem_cleanup_area(struct qcom_tzmem_area *area)
+static int qcom_tzmem_cleanup_area(struct qcom_tzmem_area *area)
 {
 	u64 *handle = area->priv;
+	int ret;
 
-	qcom_tzmem_shm_bridge_delete(*handle);
+	ret = qcom_tzmem_shm_bridge_delete(*handle);
 	kfree(handle);
+
+	return ret;
 }
 
 #endif /* CONFIG_QCOM_TZMEM_MODE_SHMBRIDGE */
@@ -218,8 +234,9 @@ static int qcom_tzmem_pool_add_memory(struct qcom_tzmem_pool *pool,
 	ret = gen_pool_add_virt(pool->genpool, (unsigned long)area->vaddr,
 				(phys_addr_t)area->paddr, size, -1);
 	if (ret) {
-		dma_free_coherent(qcom_tzmem_dev, area->size,
-				  area->vaddr, area->paddr);
+		if (!qcom_tzmem_cleanup_area(area))
+			dma_free_coherent(qcom_tzmem_dev, area->size,
+					  area->vaddr, area->paddr);
 		return ret;
 	}
 
@@ -325,9 +342,9 @@ void qcom_tzmem_pool_free(struct qcom_tzmem_pool *pool)
 
 	list_for_each_entry_safe(area, next, &pool->areas, list) {
 		list_del(&area->list);
-		qcom_tzmem_cleanup_area(area);
-		dma_free_coherent(qcom_tzmem_dev, area->size,
-				  area->vaddr, area->paddr);
+		if (!qcom_tzmem_cleanup_area(area))
+			dma_free_coherent(qcom_tzmem_dev, area->size,
+					  area->vaddr, area->paddr);
 		kfree(area);
 	}
 

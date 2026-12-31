@@ -34,6 +34,7 @@ properties:
               - qcom,sm8550-sndcard
               - qcom,sm8650-sndcard
               - qcom,sm8750-sndcard
+              - samsung,gts9uwifi-sndcard
           - const: qcom,sm8450-sndcard
       - items:
           - const: motorola,hawao-sndcard
@@ -43,8 +44,12 @@ properties:
           - fairphone,fp4-sndcard
           - fairphone,fp5-sndcard
           - google,barbet-sndcard
+          - motorola,berlna-sndcard
+          - motorola,dubai-sndcard
+          - nothing,spacewar-sndcard
           - qcom,apq8096-sndcard
           - qcom,glymur-sndcard
+          - qcom,nord-sndcard
           - qcom,qcm6490-idp-sndcard
           - qcom,qcs615-sndcard
           - qcom,qcs6490-rb3gen2-sndcard
@@ -61,6 +66,7 @@ properties:
           - qcom,sm8250-sndcard
           - qcom,sm8450-sndcard
           - qcom,x1e80100-sndcard
+          - thundercomm,qcs6490-rubikpi3-sndcard
 
   audio-routing:
     $ref: /schemas/types.yaml#/definitions/non-unique-string-array

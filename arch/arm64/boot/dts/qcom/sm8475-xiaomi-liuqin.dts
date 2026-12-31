@@ -2,6 +2,7 @@
 /dts-v1/;
 
 #include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
@@ -74,6 +75,25 @@
 
 			clocks = <&gcc GCC_DISP_HF_AXI_CLK>;
 		};
+	};
+
+	vph_pwr: vph-pwr-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "vph_pwr";
+		regulator-min-microvolt = <3700000>;
+		regulator-max-microvolt = <3700000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	/* Fixed amplifier supplies. VP is connected to the battery rail. */
+	cs35l41_va: cs35l41-va-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "cs35l41_va";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		regulator-always-on;
+		regulator-boot-on;
 	};
 
 	/*
@@ -153,6 +173,42 @@
 		startup-delay-us = <2000>;
 		pinctrl-0 = <&kb_vdd_default>;
 		pinctrl-names = "default";
+	};
+
+	/*
+	 * Onboard microphones: four analog MEMS mics on WCD938x AMIC1/3/4/5,
+	 * carried over SoundWire to the TX macro. Supplies/reset/micbias from
+	 * the vendor wcd938x-codec node. No headset jack, but the codec driver
+	 * still initialises MBHC and needs the button/headset thresholds to
+	 * avoid its missing-property error. Values follow sm8475-asus-ai2202;
+	 * the stock sound node has qcom,msm-mbhc-hphl-swh = 0 and
+	 * qcom,msm-mbhc-gnd-swh = 0, the normally-closed switches.
+	 */
+	wcd938x: audio-codec {
+		compatible = "qcom,wcd9380-codec";
+
+		reset-gpios = <&tlmm 43 GPIO_ACTIVE_LOW>;
+
+		vdd-buck-supply = <&pm8350_s10>;
+		vdd-rxtx-supply = <&pm8350_s10>;
+		vdd-io-supply = <&pm8350_s10>;
+		vdd-mic-bias-supply = <&pm8350c_bob>;
+
+		qcom,micbias1-microvolt = <2750000>;
+		qcom,micbias2-microvolt = <2750000>;
+		qcom,micbias3-microvolt = <2750000>;
+		qcom,micbias4-microvolt = <2750000>;
+		qcom,hphl-jack-type-normally-closed;
+		qcom,ground-jack-type-normally-closed;
+		qcom,mbhc-buttons-vthreshold-microvolt = <75000 150000 237000 500000
+							 500000 500000 500000 500000>;
+		qcom,mbhc-headset-vthreshold-microvolt = <1700000>;
+		qcom,mbhc-headphone-vthreshold-microvolt = <50000>;
+
+		qcom,rx-device = <&wcd_rx>;
+		qcom,tx-device = <&wcd_tx>;
+
+		#sound-dai-cells = <1>;
 	};
 
 	gpio-keys {
@@ -245,6 +301,16 @@
 		};
 	};
 
+	fingerprint {
+		compatible = "fpc,fpc1264";
+		reset-gpios = <&tlmm 41 GPIO_ACTIVE_LOW>;
+		interrupt-gpios = <&tlmm 40 GPIO_ACTIVE_HIGH>;
+		vdd-supply = <&pm8350c_l9>;
+		firmware-name = "qcom/sm8475/liuqin/fpc/fpcliu.mdt";
+		pinctrl-0 = <&fingerprint_irq>, <&fingerprint_rst>;
+		pinctrl-names = "default";
+	};
+
 	reserved-memory {
 		xbl_ramdump_mem: memory@a6b80000 {
 			reg = <0x0 0xa6b80000 0x0 0x280000>;
@@ -258,6 +324,18 @@
 
 		adsp_mem: memory@9fd00000 {
 			reg = <0x0 0x9fd00000 0x0 0x3100000>;
+			no-map;
+		};
+
+		/*
+		 * QSEECOM heap for SCM shared buffers and trusted-application
+		 * images. The stock firmware describes this as a reusable
+		 * region; mainline needs a fixed, 4 MiB-aligned region for the
+		 * SCM's coherent pool.
+		 */
+		qseecom_mem: memory@a3000000 {
+			compatible = "shared-dma-pool";
+			reg = <0x0 0xa3000000 0x0 0x2400000>;
 			no-map;
 		};
 
@@ -436,12 +514,32 @@
 	regulators-1 {
 		compatible = "qcom,pm8350c-rpmh-regulators";
 		qcom,pmic-id = "c";
+		vdd-bob-supply = <&vph_pwr>;
 
 		pm8350c_s1: smps1 {
 			regulator-name = "pm8350c_s1";
-			regulator-min-microvolt = <1800000>;
+			regulator-min-microvolt = <1880000>;
 			regulator-max-microvolt = <2024000>;
 			regulator-always-on;
+		};
+
+		/*
+		 * Camera sensor I/O and VCM I/O rails (S5KJN1 and IMX596
+		 * modules), 1.8 V.  The vendor's own regulator-pm8350c-l1
+		 * (phandle 0x300) is the camera vddio vote.
+		 */
+		pm8350c_l1: ldo1 {
+			regulator-name = "pm8350c_l1";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		pm8350c_bob: bob {
+			regulator-name = "pm8350c_bob";
+			regulator-min-microvolt = <3008000>;
+			regulator-max-microvolt = <3960000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_AUTO>;
 		};
 
 		/*
@@ -454,6 +552,26 @@
 			regulator-name = "pm8350c_l2";
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1980000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/* FPC1264 VDD: retain the validated 2960000-3008000 uV HPM range. */
+		pm8350c_l9: ldo9 {
+			regulator-name = "pm8350c_l9";
+			regulator-min-microvolt = <2960000>;
+			regulator-max-microvolt = <3008000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/*
+		 * The depth camera's I/O rail.  The vendor's own l4 range is
+		 * 1.62-3.3 V with a 1.8 V default (phandle 0x305); 1.8 V is
+		 * pinned here because nothing else on this board uses l4.
+		 */
+		pm8350c_l4: ldo4 {
+			regulator-name = "pm8350c_l4";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 
@@ -653,6 +771,239 @@
 	};
 };
 
+/* The two pairs of CS35L41s share the tertiary TDM bus. */
+&i2c15 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	cs35l41_tl: speaker-amp@43 {
+		compatible = "cirrus,cs35l41";
+		reg = <0x43>;
+		#sound-dai-cells = <1>;
+		sound-name-prefix = "TL";
+		cirrus,subsystem-id = "10251826";
+		cirrus,pll-source = "sclk";
+
+		VA-supply = <&cs35l41_va>;
+		VP-supply = <&vph_pwr>;
+
+		reset-gpios = <&tlmm 1 GPIO_ACTIVE_HIGH>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <88 IRQ_TYPE_LEVEL_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cirrus_reset_tl>, <&cirrus_irq_tl>;
+
+		cirrus,boost-peak-milliamp = <4000>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-src-select = <4>;
+		cirrus,gpio2-output-enable;
+	};
+
+	cs35l41_tr: speaker-amp@40 {
+		compatible = "cirrus,cs35l41";
+		reg = <0x40>;
+		#sound-dai-cells = <1>;
+		sound-name-prefix = "TR";
+		cirrus,subsystem-id = "10251826";
+		cirrus,pll-source = "sclk";
+
+		VA-supply = <&cs35l41_va>;
+		VP-supply = <&vph_pwr>;
+
+		reset-gpios = <&tlmm 3 GPIO_ACTIVE_HIGH>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <63 IRQ_TYPE_LEVEL_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cirrus_reset_tr>, <&cirrus_irq_tr>;
+
+		cirrus,boost-peak-milliamp = <4000>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-src-select = <4>;
+		cirrus,gpio2-output-enable;
+	};
+};
+
+&i2c17 {
+	clock-frequency = <400000>;
+	status = "okay";
+
+	cs35l41_br: speaker-amp@40 {
+		compatible = "cirrus,cs35l41";
+		reg = <0x40>;
+		#sound-dai-cells = <1>;
+		sound-name-prefix = "BR";
+		cirrus,subsystem-id = "10251826";
+		cirrus,pll-source = "sclk";
+
+		VA-supply = <&cs35l41_va>;
+		VP-supply = <&vph_pwr>;
+
+		reset-gpios = <&tlmm 92 GPIO_ACTIVE_HIGH>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <89 IRQ_TYPE_LEVEL_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cirrus_reset_br>, <&cirrus_irq_br>;
+
+		cirrus,boost-peak-milliamp = <4000>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-src-select = <4>;
+		cirrus,gpio2-output-enable;
+	};
+
+	cs35l41_bl: speaker-amp@41 {
+		compatible = "cirrus,cs35l41";
+		reg = <0x41>;
+		#sound-dai-cells = <1>;
+		sound-name-prefix = "BL";
+		cirrus,subsystem-id = "10251826";
+		cirrus,pll-source = "sclk";
+
+		VA-supply = <&cs35l41_va>;
+		VP-supply = <&vph_pwr>;
+
+		reset-gpios = <&tlmm 87 GPIO_ACTIVE_HIGH>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <90 IRQ_TYPE_LEVEL_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cirrus_reset_bl>, <&cirrus_irq_bl>;
+
+		cirrus,boost-peak-milliamp = <4000>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-src-select = <4>;
+		cirrus,gpio2-output-enable;
+	};
+};
+
+&sound {
+	compatible = "qcom,sm8450-sndcard";
+	model = "Xiaomi-Pad-6-Pro";
+
+	/*
+	 * Onboard-mic capture routing. Mainline wcd938x pins ADC1 to its TX
+	 * slave port1/channel0 and qcom,tx-port-mapping <1 1 2 3> lands that on
+	 * SoundWire master port 1 channel 0, which the TX macro exposes as
+	 * "TX SWR_INPUT0". MIC BIAS1 feeds AMIC1.
+	 */
+	audio-routing =
+		"AMIC1", "MIC BIAS1",
+		"TX SWR_INPUT0", "ADC1_OUTPUT";
+
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&tert_tdm_clk_active>, <&tert_tdm_ws_active>,
+		    <&tert_tdm_din_active>, <&tert_tdm_dout_active>;
+	pinctrl-1 = <&tert_tdm_clk_sleep>, <&tert_tdm_ws_sleep>,
+		    <&tert_tdm_din_sleep>, <&tert_tdm_dout_sleep>;
+
+	speaker-playback-dai-link {
+		link-name = "Primary Spkr Playback";
+		convert-rate = <48000>;
+		convert-channels = <4>;
+		convert-sample-format = "s24_le";
+
+		cpu {
+			sound-dai = <&q6apmbedai TERTIARY_TDM_RX_0>;
+			/*
+			 * The liuqin vendor speaker group is 48 kHz, four-channel,
+			 * 24-bit with slots 0..3 active (backend_conf.xml and the
+			 * cape resource manager both say mask 0xf).  S24_LE has a
+			 * 32-bit physical container, and q6apm accepts 16 or 32-bit
+			 * serial slots only, hence four 32-bit TDM slots.
+			 */
+			dai-tdm-slot-num = <4>;
+			dai-tdm-slot-width = <32>;
+			dai-tdm-slot-rx-mask = <1 1 1 1>;
+		};
+
+		platform {
+			sound-dai = <&q6apm>;
+		};
+
+		codec {
+			sound-dai = <&cs35l41_tl 0>, <&cs35l41_tr 0>,
+				    <&cs35l41_br 0>, <&cs35l41_bl 0>;
+			dai-format = "dsp_a";
+		};
+	};
+
+	mic-capture-dai-link {
+		link-name = "WCD Capture";
+
+		cpu {
+			sound-dai = <&q6apmbedai TX_CODEC_DMA_TX_3>;
+		};
+
+		platform {
+			sound-dai = <&q6apm>;
+		};
+
+		codec {
+			sound-dai = <&wcd938x 1>, <&swr2 0>, <&txmacro 0>;
+		};
+	};
+};
+
+&wsamacro {
+	status = "disabled";
+};
+
+&wsa2macro {
+	status = "disabled";
+};
+
+/* SWR pinctrl states live under the LPASS-local TLMM; it must probe first. */
+&lpass_tlmm {
+	status = "okay";
+};
+
+/*
+ * Mic chain: vamacro is the fsgen clock provider every other macro takes,
+ * rxmacro supplies the WCD938x master clock, txmacro captures. liuqin has
+ * no VA-macro DMICs.
+ */
+&vamacro {
+	qcom,driver-clock-order;
+	qcom,dmic-sample-rate = <600000>;
+	status = "okay";
+};
+
+&rxmacro {
+	qcom,driver-clock-order;
+	status = "okay";
+};
+
+&txmacro {
+	qcom,driver-clock-order;
+	status = "okay";
+};
+
+&swr1 {
+	status = "okay";
+
+	wcd_rx: wcd9380-rx@0,4 {
+		compatible = "sdw20217010d00";
+		reg = <0 4>;
+		qcom,rx-port-mapping = <1 2 3 4 5>;
+	};
+};
+
+&swr2 {
+	status = "okay";
+
+	wcd_tx: wcd9380-tx@0,3 {
+		compatible = "sdw20217010d00";
+		reg = <0 3>;
+		qcom,tx-port-mapping = <1 1 2 3>;
+	};
+};
+
 /*
  * Display. The panel is an 1800x2880 Novatek NT36532 driven at 120 Hz over two
  * bonded DSI links with DSC 1.1, 450x20 slices. Every number below is taken
@@ -690,9 +1041,8 @@
 	status = "okay";
 
 	/*
-	 * Reuse pipa's description rather than adding a liuqin one. Every field
-	 * of pipa_desc (drivers/gpu/drm/panel/panel-novatek-nt36532.c:442-461)
-	 * matches this unit's m81_42_02_0b: mode, porches, 120 Hz, 450x20
+	 * The liuqin panel extends HFP at 90 Hz and VFP at 60 Hz.
+	 * The 120 Hz fallback matches pipa with the same porches, 450x20
 	 * slices, 2 slices per link, 8 bpc, 8 bpp, block prediction, physical
 	 * size. Its init sequence agrees with the vendor's 194-command blob in
 	 * 183 places, including the one command that encodes this panel's
@@ -717,7 +1067,7 @@
 	 * DSI has no consumer for it here.
 	 */
 	panel: panel@0 {
-		compatible = "xiaomi,pipa-nt36532";
+		compatible = "xiaomi,liuqin-nt36532", "xiaomi,pipa-nt36532";
 		reg = <0>;
 
 		vddio-supply = <&pm8350c_l2>;
@@ -885,17 +1235,17 @@
 };
 
 &remoteproc_adsp {
-	firmware-name = "qcom/sm8475/liuqin/adsp.mbn";
+	firmware-name = "qcom/sm8475/liuqin/dsp/adsp.mdt";
 	status = "okay";
 };
 
 &remoteproc_cdsp {
-	firmware-name = "qcom/sm8475/liuqin/cdsp.mbn";
+	firmware-name = "qcom/sm8475/liuqin/dsp/cdsp.mdt";
 	status = "okay";
 };
 
 &remoteproc_slpi {
-	firmware-name = "qcom/sm8475/liuqin/slpi.mbn";
+	firmware-name = "qcom/sm8475/liuqin/dsp/slpi.mdt";
 	status = "okay";
 };
 
@@ -950,9 +1300,298 @@
 	};
 };
 
+/* Camera sensor rails copied from the vendor board wiring. */
+/ {
+	/*
+	 * Camera module rails, from the vendor runtime DT: the wide and front
+	 * modules each have their own DVDD/AVDD switches on TLMM GPIOs, and
+	 * the depth module has one AVDD switch.  The vendor's 100 us enable
+	 * ramp delay is kept.
+	 */
+	camera_wide_dvdd_ldo: camera-wide-dvdd-ldo {
+		compatible = "regulator-fixed";
+		regulator-name = "camera_wide_dvdd_ldo";
+		regulator-min-microvolt = <1100000>;
+		regulator-max-microvolt = <1100000>;
+		regulator-enable-ramp-delay = <100>;
+		gpio = <&tlmm 85 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	camera_wide_avdd_ldo: camera-wide-avdd-ldo {
+		compatible = "regulator-fixed";
+		regulator-name = "camera_wide_avdd_ldo";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		regulator-enable-ramp-delay = <100>;
+		gpio = <&tlmm 52 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	camera_front_vdig_ldo: camera-front-vdig-ldo {
+		compatible = "regulator-fixed";
+		regulator-name = "camera_front_vdig_ldo";
+		regulator-min-microvolt = <1100000>;
+		regulator-max-microvolt = <1100000>;
+		regulator-enable-ramp-delay = <100>;
+		gpio = <&tlmm 74 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	camera_front_avdd_ldo: camera-front-avdd-ldo {
+		compatible = "regulator-fixed";
+		regulator-name = "camera_front_avdd_ldo";
+		regulator-min-microvolt = <2900000>;
+		regulator-max-microvolt = <2900000>;
+		vin-supply = <&pm8350c_bob>;
+		regulator-enable-ramp-delay = <100>;
+		gpio = <&tlmm 119 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	camera_deep_avdd: camera-deep-avdd {
+		compatible = "regulator-fixed";
+		regulator-name = "camera_deep_avdd";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		regulator-enable-ramp-delay = <100>;
+		gpio = <&tlmm 118 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+};
+
 &tlmm {
 	gpio-reserved-ranges = <28 4>, <36 4>;
 	status = "okay";
+
+	/* The vendor camera graph muxes MCLK2 onto GPIO102. */
+	cam_sensor_mclk2_active: cam-sensor-mclk2-active-state {
+		pins = "gpio102";
+		function = "cam_mclk";
+		drive-strength = <4>;
+		bias-disable;
+	};
+
+	cam_sensor_mclk2_suspend: cam-sensor-mclk2-suspend-state {
+		pins = "gpio102";
+		function = "cam_mclk";
+		drive-strength = <4>;
+		bias-pull-down;
+	};
+
+	cam_sensor_active_rst0: cam-sensor-active-rst0-state {
+		pins = "gpio126";
+		function = "gpio";
+		drive-strength = <4>;
+		bias-disable;
+	};
+
+	cam_sensor_suspend_rst0: cam-sensor-suspend-rst0-state {
+		pins = "gpio126";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	/* IMX596 (front): MCLK5 on gpio105, RESET5 on gpio127 (vendor runtime DT). */
+	cam_sensor_mclk5_active: cam-sensor-mclk5-active-state {
+		pins = "gpio105";
+		function = "cam_mclk";
+		drive-strength = <4>;
+		bias-disable;
+	};
+
+	cam_sensor_mclk5_suspend: cam-sensor-mclk5-suspend-state {
+		pins = "gpio105";
+		function = "cam_mclk";
+		drive-strength = <4>;
+		bias-pull-down;
+	};
+
+	cam_sensor_active_rst5: cam-sensor-active-rst5-state {
+		pins = "gpio127";
+		function = "gpio";
+		drive-strength = <4>;
+		bias-disable;
+	};
+
+	cam_sensor_suspend_rst5: cam-sensor-suspend-rst5-state {
+		pins = "gpio127";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	/* SC202CS (depth): MCLK1 on gpio101, RESET1 on gpio24 (vendor runtime DT). */
+	cam_sensor_mclk1_active: cam-sensor-mclk1-active-state {
+		pins = "gpio101";
+		function = "cam_mclk";
+		drive-strength = <4>;
+		bias-disable;
+	};
+
+	cam_sensor_mclk1_suspend: cam-sensor-mclk1-suspend-state {
+		pins = "gpio101";
+		function = "cam_mclk";
+		drive-strength = <4>;
+		bias-pull-down;
+	};
+
+	cam_sensor_active_rst1: cam-sensor-active-rst1-state {
+		pins = "gpio24";
+		function = "gpio";
+		drive-strength = <4>;
+		bias-disable;
+	};
+
+	cam_sensor_suspend_rst1: cam-sensor-suspend-rst1-state {
+		pins = "gpio24";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	/*
+	 * CS35L41 reset and INTB pins. Drive 16 / bias-disable / output-high
+	 * on reset and drive 2 / input-enable / pull-up on IRQ are the vendor
+	 * cirrus_reset_default_* and cirrus_irq_default_* states at
+	 * abl-final-fdt.dts:5185-5281.
+	 */
+	cirrus_reset_tl: cirrus-reset-tl-state {
+		pins = "gpio1";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-disable;
+		output-high;
+	};
+
+	cirrus_irq_tl: cirrus-irq-tl-state {
+		pins = "gpio88";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	cirrus_reset_tr: cirrus-reset-tr-state {
+		pins = "gpio3";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-disable;
+		output-high;
+	};
+
+	cirrus_irq_tr: cirrus-irq-tr-state {
+		pins = "gpio63";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	cirrus_reset_br: cirrus-reset-br-state {
+		pins = "gpio92";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-disable;
+		output-high;
+	};
+
+	cirrus_irq_br: cirrus-irq-br-state {
+		pins = "gpio89";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	cirrus_reset_bl: cirrus-reset-bl-state {
+		pins = "gpio87";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-disable;
+		output-high;
+	};
+
+	cirrus_irq_bl: cirrus-irq-bl-state {
+		pins = "gpio90";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
+
+	/*
+	 * Tertiary TDM to the CS35L41s. Function, pins and drive come from
+	 * abl-final-fdt.dts:1795-1928; sleep states are gpio + pull-down.
+	 */
+	tert_tdm_clk_active: tert-tdm-clk-active-state {
+		pins = "gpio121";
+		function = "mi2s2_sck";
+		drive-strength = <8>;
+		bias-disable;
+		output-high;
+	};
+
+	tert_tdm_clk_sleep: tert-tdm-clk-sleep-state {
+		pins = "gpio121";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	tert_tdm_ws_active: tert-tdm-ws-active-state {
+		pins = "gpio123";
+		function = "mi2s2_ws";
+		drive-strength = <8>;
+		bias-disable;
+		output-high;
+	};
+
+	tert_tdm_ws_sleep: tert-tdm-ws-sleep-state {
+		pins = "gpio123";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	tert_tdm_din_active: tert-tdm-din-active-state {
+		pins = "gpio122";
+		function = "mi2s2_data0";
+		drive-strength = <8>;
+		bias-disable;
+	};
+
+	tert_tdm_din_sleep: tert-tdm-din-sleep-state {
+		pins = "gpio122";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	tert_tdm_dout_active: tert-tdm-dout-active-state {
+		pins = "gpio124";
+		function = "mi2s2_data1";
+		drive-strength = <8>;
+		bias-disable;
+	};
+
+	tert_tdm_dout_sleep: tert-tdm-dout-sleep-state {
+		pins = "gpio124";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	fingerprint_irq: fingerprint-irq-state {
+		pins = "gpio40";
+		function = "gpio";
+		bias-pull-down;
+	};
+
+	fingerprint_rst: fingerprint-rst-state {
+		pins = "gpio41";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-high;
+	};
 
 	usb3_phy_portselect_default: usb3-phy-portselect-state {
 		pins = "gpio91";
@@ -1132,6 +1771,7 @@
 };
 
 &usb_1 {
+	/delete-property/ usb-role-switch;
 	qcom,select-utmi-as-pipe-clk;
 	dr_mode = "peripheral";
 	maximum-speed = "high-speed";
@@ -1165,4 +1805,271 @@
 
 &usb_1_qmpphy_out {
 	remote-endpoint = <&pmic_glink_ss_in>;
+};
+
+&soc {
+	camss: isp@acb7000 {
+		compatible = "qcom,sm8475-camss";
+		qcom,ife680-pix;
+
+		reg = <0x0 0x0acb7000 0x0 0x0d00>,
+		      <0x0 0x0acb9000 0x0 0x0d00>,
+		      <0x0 0x0acbb000 0x0 0x0d00>,
+		      <0x0 0x0acc6000 0x0 0x0a00>,
+		      <0x0 0x0acca000 0x0 0x0a00>,
+		      <0x0 0x0acb6000 0x0 0x1000>,
+		      <0x0 0x0ace4000 0x0 0x2000>,
+		      <0x0 0x0ace6000 0x0 0x2000>,
+		      <0x0 0x0ace8000 0x0 0x2000>,
+		      <0x0 0x0acea000 0x0 0x2000>,
+		      <0x0 0x0acec000 0x0 0x2000>,
+		      <0x0 0x0acee000 0x0 0x2000>,
+		      <0x0 0x0ac62000 0x0 0xf000>,
+		      <0x0 0x0ac71000 0x0 0xf000>,
+		      <0x0 0x0ac80000 0x0 0xf000>,
+		      <0x0 0x0acc6000 0x0 0x2800>,
+		      <0x0 0x0acca000 0x0 0x2800>;
+		reg-names = "csid0", "csid1", "csid2", "csid_lite0", "csid_lite1",
+			    "csid_wrapper", "csiphy0", "csiphy1", "csiphy2", "csiphy3",
+			    "csiphy4", "csiphy5", "vfe0", "vfe1", "vfe2",
+			    "vfe_lite0", "vfe_lite1";
+
+		clocks = <&camcc CAM_CC_CAMNOC_AXI_CLK>,
+			 <&gcc GCC_CAMERA_HF_AXI_CLK>,
+			 <&camcc CAM_CC_CPAS_AHB_CLK>,
+			 <&camcc CAM_CC_CPAS_FAST_AHB_CLK>,
+			 <&camcc CAM_CC_CPAS_IFE_0_CLK>,
+			 <&camcc CAM_CC_CPAS_IFE_1_CLK>,
+			 <&camcc CAM_CC_CPAS_IFE_2_CLK>,
+			 <&camcc CAM_CC_CPAS_IFE_LITE_CLK>,
+			 <&camcc CAM_CC_CSID_CLK>,
+			 <&camcc CAM_CC_CSID_CSIPHY_RX_CLK>,
+			 <&camcc CAM_CC_CSIPHY0_CLK>, <&camcc CAM_CC_CSI0PHYTIMER_CLK>,
+			 <&camcc CAM_CC_CSIPHY1_CLK>, <&camcc CAM_CC_CSI1PHYTIMER_CLK>,
+			 <&camcc CAM_CC_CSIPHY2_CLK>, <&camcc CAM_CC_CSI2PHYTIMER_CLK>,
+			 <&camcc CAM_CC_CSIPHY3_CLK>, <&camcc CAM_CC_CSI3PHYTIMER_CLK>,
+			 <&camcc CAM_CC_CSIPHY4_CLK>, <&camcc CAM_CC_CSI4PHYTIMER_CLK>,
+			 <&camcc CAM_CC_CSIPHY5_CLK>, <&camcc CAM_CC_CSI5PHYTIMER_CLK>,
+			 <&camcc CAM_CC_IFE_0_FAST_AHB_CLK>, <&camcc CAM_CC_IFE_0_CLK>,
+			 <&camcc CAM_CC_IFE_1_FAST_AHB_CLK>, <&camcc CAM_CC_IFE_1_CLK>,
+			 <&camcc CAM_CC_IFE_2_FAST_AHB_CLK>, <&camcc CAM_CC_IFE_2_CLK>,
+			 <&camcc CAM_CC_IFE_LITE_AHB_CLK>, <&camcc CAM_CC_IFE_LITE_CLK>,
+			 <&camcc CAM_CC_IFE_LITE_CSID_CLK>,
+			 <&camcc CAM_CC_IFE_LITE_CPHY_RX_CLK>;
+		clock-names = "camnoc_rt_axi", "gcc_axi_hf", "cpas_ahb",
+			      "cpas_fast_ahb", "cpas_vfe0", "cpas_vfe1", "cpas_vfe2",
+			      "cpas_ife_lite", "csid", "csiphy_rx",
+			      "csiphy0", "csiphy0_timer", "csiphy1", "csiphy1_timer",
+			      "csiphy2", "csiphy2_timer", "csiphy3", "csiphy3_timer",
+			      "csiphy4", "csiphy4_timer", "csiphy5", "csiphy5_timer",
+			      "vfe0_fast_ahb", "vfe0", "vfe1_fast_ahb", "vfe1",
+			      "vfe2_fast_ahb", "vfe2", "vfe_lite_ahb", "vfe_lite",
+			      "vfe_lite_csid", "vfe_lite_cphy_rx";
+
+		interrupts = <GIC_SPI 464 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 466 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 640 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 468 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 359 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 477 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 478 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 479 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 448 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 122 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 89 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 465 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 467 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 641 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 469 IRQ_TYPE_EDGE_RISING>,
+			     <GIC_SPI 360 IRQ_TYPE_EDGE_RISING>;
+		interrupt-names = "csid0", "csid1", "csid2", "csid_lite0", "csid_lite1",
+				  "csiphy0", "csiphy1", "csiphy2", "csiphy3", "csiphy4",
+				  "csiphy5", "vfe0", "vfe1", "vfe2", "vfe_lite0", "vfe_lite1";
+
+		interconnects = <&gem_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
+				 &config_noc SLAVE_CAMERA_CFG QCOM_ICC_TAG_ACTIVE_ONLY>,
+				<&mmss_noc MASTER_CAMNOC_HF QCOM_ICC_TAG_ALWAYS
+				 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>;
+		interconnect-names = "cam_ahb", "cam_hf_mnoc";
+		/*
+		 * The ife/sfe write masters use SIDs {0x800,0x820,0x840,0x860,
+		 * 0xc00,0xc20,0xc40,0xc60} (vendor DT lists all eight with mask
+		 * 0x460; the arm-smmu mask field is only 8 bits [23:16], so the
+		 * vendor's 0x400 is a flag and the real mask is 0x60).  One entry
+		 * cannot span bit 10, hence two entries.  With the upstream
+		 * (0x800 0x20) the WM writes from 0x840/0x860/0xc0x are silently
+		 * dropped by the SMMU (no fault) and no frame data reaches DRAM.
+		 */
+		iommus = <&apps_smmu 0x800 0x60>, <&apps_smmu 0xc00 0x60>;
+
+		power-domains = <&camcc IFE_0_GDSC>,
+				<&camcc IFE_1_GDSC>,
+				<&camcc IFE_2_GDSC>,
+				<&camcc TITAN_TOP_GDSC>;
+		power-domain-names = "ife0", "ife1", "ife2", "top";
+		vdda-phy-supply = <&pm8350_l5>;
+		vdda-pll-supply = <&pm8350c_l10>;
+		status = "okay";
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			port@0 { reg = <0>; };
+			port@1 { reg = <1>; };
+			port@2 { reg = <2>; };
+			port@3 { reg = <3>; };
+			port@4 { reg = <4>; };
+			port@5 { reg = <5>; };
+		};
+	};
+};
+
+&cci0 {
+	qcom,serialize-masters;
+	assigned-clocks = <&camcc CAM_CC_CAMNOC_AXI_CLK>,
+			  <&camcc CAM_CC_CCI_0_CLK>;
+	assigned-clock-rates = <300000000>, <37500000>;
+	status = "okay";
+};
+
+&cci0_i2c0 {
+	vbus-supply = <&pm8350c_l1>;
+	status = "okay";
+
+	/* AAC IMX596 GT24P64E: read via imx596 NVMEM provider at 0x51. */
+	eeprom@50 {
+		compatible = "atmel,24c64";
+		reg = <0x50>;
+		status = "disabled";
+	};
+
+	camera@10 {
+		compatible = "sony,imx596";
+		reg = <0x10>;
+		eeprom-size = <8192>;
+		eeprom-address = <0x51>;
+		orientation = <0>;
+		power-domains = <&camcc TITAN_TOP_GDSC>;
+		clocks = <&camcc CAM_CC_MCLK5_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK5_CLK>;
+		assigned-clock-rates = <19200000>;
+		reset-gpios = <&tlmm 127 GPIO_ACTIVE_LOW>;
+		avdd-supply = <&camera_front_avdd_ldo>;
+		dvdd-supply = <&camera_front_vdig_ldo>;
+		iovdd-supply = <&pm8350c_l1>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam_sensor_mclk5_active &cam_sensor_active_rst5>;
+
+		port {
+			imx596_ep: endpoint {
+				link-frequencies = /bits/ 64 <678400000>;
+				clock-lanes = <0>;
+				data-lanes = <1 2 3 4>;
+				remote-endpoint = <&camss_in2>;
+			};
+		};
+	};
+};
+
+&cci0_i2c1 {
+	vbus-supply = <&pm8350c_l1>;
+	status = "okay";
+
+	camera_lens: lens@c {
+		compatible = "qtech,liuqin-gt9764";
+		reg = <0x0c>;
+		vdd-supply = <&pm8350c_l7>;
+		vddio-supply = <&pm8350c_l1>;
+	};
+
+	camera@10 {
+		compatible = "samsung,s5kjn1";
+		lens-focus = <&camera_lens>;
+		flash-leds = <&rear_flash>;
+		eeprom-size = <18432>;
+		eeprom-address = <0x51>;
+		orientation = <1>; /* rear */
+		reg = <0x10>;
+		power-domains = <&camcc TITAN_TOP_GDSC>;
+		clocks = <&camcc CAM_CC_MCLK2_CLK>;
+		assigned-clocks = <&camcc CAM_CC_MCLK2_CLK>;
+		/*
+		 * 24 MHz selects the upstream mode tables.  The vendor's four
+		 * 19.2 MHz tables are selected by changing this rate; this node
+		 * runs at 19200000 (the vendor tables), and the driver rejects
+		 * any MCLK it has no mode table for.
+		 */
+		assigned-clock-rates = <19200000>;
+		reset-gpios = <&tlmm 126 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default", "sleep";
+		pinctrl-0 = <&cam_sensor_mclk2_active &cam_sensor_active_rst0>;
+		pinctrl-1 = <&cam_sensor_mclk2_suspend &cam_sensor_suspend_rst0>;
+		vddd-supply = <&camera_wide_dvdd_ldo>;
+		vdda-supply = <&camera_wide_avdd_ldo>;
+		vddio-supply = <&pm8350c_l1>;
+		status = "okay";
+
+		port {
+			camera_out: endpoint {
+				clock-lanes = <0>;
+				/* Sensor lane numbering follows samsung,s5kjn1.yaml. */
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <700000000>;
+				remote-endpoint = <&camss_in3>;
+			};
+		};
+	};
+
+	eeprom@51 {
+		compatible = "atmel,24c128";
+		reg = <0x51>;
+		status = "disabled";
+	};
+};
+
+/*
+ * Rear camera flash: PM8350C LED controller channel 1, matching OEM
+ * camxoverridesettings.txt limits (130 mA torch, 375 mA flash, 200 ms max).
+ */
+&pm8350c_flash {
+	status = "okay";
+
+	rear_flash: led-0 {
+		qcom,no-external-strobe;
+		function = LED_FUNCTION_FLASH;
+		color = <LED_COLOR_ID_WHITE>;
+		led-sources = <1>;
+		led-max-microamp = <130000>;
+		flash-max-microamp = <375000>;
+		flash-max-timeout-us = <200000>;
+	};
+};
+
+&camss {
+	ports {
+		port@2 {
+			reg = <2>;
+			camss_in2: endpoint {
+				link-frequencies = /bits/ 64 <678400000>;
+				clock-lanes = <7>;
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&imx596_ep>;
+			};
+		};
+
+		port@3 {
+			reg = <3>;
+			camss_in3: endpoint {
+				link-frequencies = /bits/ 64 <700000000>;
+				clock-lanes = <7>;
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&camera_out>;
+			};
+		};
+	};
+};
+
+&scm {
+	memory-region = <&qseecom_mem>;
+	memory-region-names = "qseecom";
 };

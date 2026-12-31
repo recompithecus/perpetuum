@@ -6,6 +6,7 @@
 /dts-v1/;
 
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/gpio-keys.h>
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/leds/common.h>
 #include <dt-bindings/pinctrl/mt65xx.h>
@@ -36,8 +37,6 @@
 		fdt-handoff {
 			stock-compatible = "mediatek,MT6897";
 			stock-model = "MT8792";
-			/* Lenovo's bootloader passes this word on every boot. */
-			stock-bootargs = "lenovoraw_backup_size=0";
 			keep-initrd;
 		};
 
@@ -67,6 +66,34 @@
 		gpio = <&pio 63 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
 		regulator-boot-on;
+	};
+
+	/* Shared 2.8 V analog rail for rear and front camera sensors. */
+	cam_avdd: regulator-cam-avdd {
+		compatible = "regulator-fixed";
+		regulator-name = "cam_avdd";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		gpio = <&pio 36 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	cam0_dvdd: regulator-cam0-dvdd {
+		compatible = "regulator-fixed";
+		regulator-name = "cam0_dvdd";
+		regulator-min-microvolt = <1200000>;
+		regulator-max-microvolt = <1200000>;
+		gpio = <&pio 38 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	cam1_dvdd: regulator-cam1-dvdd {
+		compatible = "regulator-fixed";
+		regulator-name = "cam1_dvdd";
+		regulator-min-microvolt = <1200000>;
+		regulator-max-microvolt = <1200000>;
+		gpio = <&pio 37 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
 	};
 
 	/* 8 GiB; the bootloader passes what is usable. */
@@ -120,6 +147,18 @@
 			reg = <0 0x8d900000 0 0x1400000>;
 		};
 
+		/* Preloaded RV55 VCP firmware image authenticated by LK from vcp_b. */
+		vcp_firmware: memory@beb00000 {
+			reg = <0 0xbeb00000 0 0x800000>;
+			no-map;
+		};
+
+		/* GenieZone hyp-mmu protected MM-IOMMU page-table pool. */
+		smmu_protpgd: memory@f9e00000 {
+			reg = <0 0xf9e00000 0 0x2200000>;
+			no-map;
+		};
+
 		/* Beanpod iSEE TEE shared memory pool carved out by LK. */
 		security_tee_ree: memory@23bc00000 {
 			compatible = "mediatek,security_tee_ree";
@@ -146,6 +185,37 @@
 		wakeup-source;
 	};
 
+	flash-led-controller {
+		compatible = "ocs,ocp8110";
+		flash-gpios = <&pio 119 GPIO_ACTIVE_HIGH>;
+		enable-gpios = <&pio 120 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&flash_pins>;
+
+		flash_led: led {
+			function = LED_FUNCTION_FLASH;
+			color = <LED_COLOR_ID_WHITE>;
+			flash-max-timeout-us = <300000>;
+		};
+	};
+
+	/* Folio cover Hall sensor (hall_1 on GPIO1; hall_2 on GPIO26 is pogo dock detect). */
+	gpio-keys {
+		compatible = "gpio-keys";
+		pinctrl-names = "default";
+		pinctrl-0 = <&hall_lid_pins>;
+
+		switch-lid {
+			label = "Lid Switch";
+			gpios = <&pio 1 GPIO_ACTIVE_LOW>;
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_LID>;
+			debounce-interval = <100>;
+			wakeup-source;
+			wakeup-event-action = <EV_ACT_DEASSERTED>;
+		};
+	};
+
 	sound {
 		compatible = "mediatek,mt6897-mt6368-sound";
 		model = "tb373fu-audio";
@@ -153,6 +223,7 @@
 		mediatek,speaker-codecs = <&aw88395_0>, <&aw88395_1>,
 					  <&aw88395_2>, <&aw88395_3>;
 		mediatek,pmic-codec = <&mt6368_codec>;
+		mediatek,dptx-codec = <&dp_tx>;
 	};
 
 	i2c-sensor {
@@ -216,6 +287,10 @@
 	};
 };
 
+&dvfsrc {
+	status = "okay";
+};
+
 &gpu {
 	status = "okay";
 };
@@ -246,6 +321,44 @@
 	};
 };
 
+&i2c4 {
+	clock-frequency = <400000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c4_pins>, <&cam0_mclk_pins>;
+	status = "okay";
+
+	rear_lens: lens@c {
+		compatible = "mediatek,gt9772b";
+		reg = <0x0c>;
+		vdd-supply = <&mt6368_vibr>;
+		vddio-supply = <&mt6368_vsim2>;
+	};
+
+	/* Rear camera: OmniVision OV13B10 (13 MP, 0x6c >> 1). */
+	ov13b10: camera-sensor@36 {
+		compatible = "ovti,ov13b10";
+		reg = <0x36>;
+		clocks = <&topckgen CLK_TOP_CAMTG2_SEL>;
+		assigned-clocks = <&topckgen CLK_TOP_CAMTG2_SEL>;
+		assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_192M_D8>;
+		avdd-supply = <&cam_avdd>;
+		dvdd-supply = <&cam0_dvdd>;
+		dovdd-supply = <&mt6368_vsim2>;
+		reset-gpios = <&pio 116 GPIO_ACTIVE_LOW>;
+		orientation = <1>;
+		rotation = <0>;
+		lens-focus = <&rear_lens>;
+
+		port {
+			ov13b10_out: endpoint {
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <560000000>;
+				remote-endpoint = <&seninf_csi1_in0>;
+			};
+		};
+	};
+};
+
 &i2c5 {
 	clock-frequency = <1000000>;
 	status = "okay";
@@ -265,7 +378,8 @@
 			constant-charge-current-max-microamp = <3150000>;
 			input-current-limit-microamp = <3000000>;
 			charge-term-current-microamp = <350000>;
-			power-supplies = <&mt6375_tcpc>;
+			mediatek,tcpc = <&mt6375_tcpc>;
+			mediatek,fuel-gauge = <&mm8013>;
 		};
 
 		mt6375_tcpc: tcpc {
@@ -303,6 +417,14 @@
 				ports {
 					#address-cells = <1>;
 					#size-cells = <0>;
+
+					port@0 {
+						reg = <0>;
+
+						usb_c_hs: endpoint {
+							remote-endpoint = <&ssusb_role_sw>;
+						};
+					};
 
 					port@1 {
 						reg = <1>;
@@ -342,7 +464,7 @@
 		};
 	};
 
-	fuel-gauge@55 {
+	mm8013: fuel-gauge@55 {
 		compatible = "mitsumi,mm8013";
 		reg = <0x55>;
 	};
@@ -397,6 +519,36 @@
 		reset-gpios = <&pio 81 GPIO_ACTIVE_HIGH>;
 		awinic,audio-channel = <3>;
 		sound-name-prefix = "Spk3";
+	};
+};
+
+&i2c9 {
+	clock-frequency = <400000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&i2c9_pins>, <&cam1_mclk_pins>;
+	status = "okay";
+
+	/* Front camera: SmartSens SC820CS / D154 (8 MP, 0x6c >> 1). */
+	sc820cs: camera-sensor@36 {
+		compatible = "smartsens,d154";
+		reg = <0x36>;
+		clocks = <&topckgen CLK_TOP_CAMTG4_SEL>;
+		assigned-clocks = <&topckgen CLK_TOP_CAMTG4_SEL>;
+		assigned-clock-parents = <&topckgen CLK_TOP_UNIVPLL_192M_D8>;
+		avdd-supply = <&cam_avdd>;
+		dvdd-supply = <&cam1_dvdd>;
+		dovdd-supply = <&mt6368_vsim2>;
+		reset-gpios = <&pio 118 GPIO_ACTIVE_LOW>;
+		orientation = <0>;
+		rotation = <0>;
+
+		port {
+			sc820cs_out: endpoint {
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <330000000>;
+				remote-endpoint = <&seninf_csi0_in0>;
+			};
+		};
 	};
 };
 
@@ -481,6 +633,26 @@
 	status = "okay";
 };
 
+&mmc1 {
+	pinctrl-names = "default", "state_uhs";
+	pinctrl-0 = <&mmc1_pins_default>;
+	pinctrl-1 = <&mmc1_pins_uhs>;
+	cd-gpios = <&pio 33 GPIO_ACTIVE_HIGH>;
+	bus-width = <4>;
+	max-frequency = <200000000>;
+	cap-sd-highspeed;
+	sd-uhs-sdr12;
+	sd-uhs-sdr25;
+	sd-uhs-sdr50;
+	sd-uhs-sdr104;
+	sd-uhs-ddr50;
+	no-mmc;
+	no-sdio;
+	vmmc-supply = <&mt6368_vmch>;
+	vqmmc-supply = <&mt6368_vmc>;
+	status = "okay";
+};
+
 /* The PMIC's home key input is the volume-down key. */
 &mt6363_home_key {
 	linux,keycodes = <KEY_VOLUMEDOWN>;
@@ -556,6 +728,32 @@
 		regulator-max-microvolt = <3000000>;
 	};
 
+	mt6368_vibr: vibr {
+		regulator-name = "mt6368_vibr";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+	};
+
+	mt6368_vmc: vmc {
+		regulator-name = "mt6368_vmc";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-enable-ramp-delay = <680>;
+	};
+
+	mt6368_vmch: vmch {
+		regulator-name = "mt6368_vmch";
+		regulator-min-microvolt = <2900000>;
+		regulator-max-microvolt = <3000000>;
+		regulator-enable-ramp-delay = <680>;
+	};
+
+	mt6368_vsim2: vsim2 {
+		regulator-name = "mt6368_vsim2";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+	};
+
 	vusb: vusb {
 		regulator-name = "vusb";
 		regulator-boot-on;
@@ -611,6 +809,14 @@
 		};
 	};
 
+	flash_pins: flash-pins {
+		pins {
+			pinmux = <PINMUX_GPIO119__FUNC_GPIO119>,
+				 <PINMUX_GPIO120__FUNC_GPIO120>;
+			output-low;
+		};
+	};
+
 	fp_pins: fp-pins {
 		pins-spi {
 			pinmux = <PINMUX_GPIO50__FUNC_SPI1_CLK>,
@@ -628,6 +834,58 @@
 		pins-rst {
 			pinmux = <PINMUX_GPIO134__FUNC_GPIO134>;
 			output-low;
+		};
+	};
+
+	hall_lid_pins: hall-lid-pins {
+		pins {
+			pinmux = <PINMUX_GPIO1__FUNC_GPIO1>;
+			input-enable;
+			bias-pull-up;
+		};
+	};
+
+	mmc1_pins_default: mmc1-default-pins {
+		pins-cd {
+			pinmux = <PINMUX_GPIO33__FUNC_GPIO33>;
+			input-enable;
+			bias-pull-up = <MTK_PUPD_SET_R1R0_01>;
+		};
+
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO73__FUNC_MSDC1_CMD>,
+				 <PINMUX_GPIO74__FUNC_MSDC1_DAT0>,
+				 <PINMUX_GPIO75__FUNC_MSDC1_DAT1>,
+				 <PINMUX_GPIO76__FUNC_MSDC1_DAT2>,
+				 <PINMUX_GPIO77__FUNC_MSDC1_DAT3>;
+			input-enable;
+			drive-strength = <8>;
+			bias-pull-up = <MTK_PUPD_SET_R1R0_01>;
+		};
+
+		pins-clk {
+			pinmux = <PINMUX_GPIO72__FUNC_MSDC1_CLK>;
+			drive-strength = <8>;
+			bias-pull-down = <MTK_PUPD_SET_R1R0_10>;
+		};
+	};
+
+	mmc1_pins_uhs: mmc1-uhs-pins {
+		pins-cmd-dat {
+			pinmux = <PINMUX_GPIO73__FUNC_MSDC1_CMD>,
+				 <PINMUX_GPIO74__FUNC_MSDC1_DAT0>,
+				 <PINMUX_GPIO75__FUNC_MSDC1_DAT1>,
+				 <PINMUX_GPIO76__FUNC_MSDC1_DAT2>,
+				 <PINMUX_GPIO77__FUNC_MSDC1_DAT3>;
+			input-enable;
+			drive-strength = <8>;
+			bias-pull-up = <MTK_PUPD_SET_R1R0_01>;
+		};
+
+		pins-clk {
+			pinmux = <PINMUX_GPIO72__FUNC_MSDC1_CLK>;
+			drive-strength = <8>;
+			bias-pull-down = <MTK_PUPD_SET_R1R0_10>;
 		};
 	};
 
@@ -693,7 +951,85 @@
 	};
 };
 
+&cam_vcore_pd {
+	domain-supply = <&mt6319_6_vbuck1>;
+};
+
+&seninf_top {
+	status = "okay";
+};
+
+&seninf_csi0 {
+	mediatek,dphy-settle-delay-dt = <0x28>;
+	mediatek,dphy-clk-settle-delay = <0x28>;
+	mediatek,hs-trail-parameter = <0x40>;
+};
+
+&seninf_csi0_in {
+	seninf_csi0_in0: endpoint@0 {
+		reg = <0>;
+		data-lanes = <1 2 3 4>;
+		remote-endpoint = <&sc820cs_out>;
+	};
+};
+
+&seninf_csi1 {
+	mediatek,dphy-settle-delay-dt = <0x28>;
+	mediatek,dphy-clk-settle-delay = <0x28>;
+	mediatek,hs-trail-parameter = <0x40>;
+};
+
+&seninf_csi1_in {
+	seninf_csi1_in0: endpoint@0 {
+		reg = <0>;
+		data-lanes = <1 2 3 4>;
+		remote-endpoint = <&ov13b10_out>;
+	};
+};
+
+&camsv1 {
+	status = "okay";
+};
+
+&camsv2 {
+	status = "okay";
+};
+
 &spmi {
+	/*
+	 * MT6319 buck PMIC at SPMI slave 6 (MT6315-compatible register map).
+	 * vbuck1 supplies the camera VMM rail; vbuck2..4 stay always-on so
+	 * regulator late cleanup never drops bootloader-enabled rails.
+	 */
+	mt6319_6: pmic@6 {
+		compatible = "mediatek,mt6315-regulator";
+		reg = <0x6 SPMI_USID>;
+
+		regulators {
+			mt6319_6_vbuck1: vbuck1 {
+				regulator-name = "mt6319_6_vbuck1";
+				regulator-min-microvolt = <600000>;
+				regulator-max-microvolt = <850000>;
+				regulator-enable-ramp-delay = <256>;
+			};
+
+			vbuck2 {
+				regulator-name = "mt6319_6_vbuck2";
+				regulator-always-on;
+			};
+
+			vbuck3 {
+				regulator-name = "mt6319_6_vbuck3";
+				regulator-always-on;
+			};
+
+			vbuck4 {
+				regulator-name = "mt6319_6_vbuck4";
+				regulator-always-on;
+			};
+		};
+	};
+
 	mt6685: pmic@9 {
 		compatible = "mediatek,mt6685";
 		reg = <0x9 SPMI_USID>;
@@ -712,13 +1048,33 @@
 };
 
 &ssusb {
-	dr_mode = "peripheral";
-	maximum-speed = "high-speed";
+	dr_mode = "otg";
+	maximum-speed = "super-speed";
 	mediatek,force-vbus;
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
+	status = "okay";
+
+	port {
+		ssusb_role_sw: endpoint {
+			remote-endpoint = <&usb_c_hs>;
+		};
+	};
+};
+
+&xhci0 {
 	status = "okay";
 };
 
 &ufshci {
+	status = "okay";
+};
+
+&vcp {
+	status = "okay";
+};
+
+&vdec {
 	status = "okay";
 };
 

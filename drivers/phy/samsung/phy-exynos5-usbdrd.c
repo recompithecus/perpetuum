@@ -509,6 +509,7 @@ struct exynos5_usbdrd_phy_drvdata {
  * @regulators: regulators for phy
  * @sw: TypeC orientation switch handle
  * @orientation: TypeC connector orientation - normal or flipped
+ * @orientation_known: TypeC connector orientation has been reported
  * @pipe3_ready: the PIPE3 phy is initialized, its lanes muxed for
  *		 @pipe3_orientation
  * @pipe3_orientation: TypeC connector orientation the PIPE3 lanes are muxed
@@ -536,6 +537,7 @@ struct exynos5_usbdrd_phy {
 
 	struct typec_switch_dev *sw;
 	enum typec_orientation orientation;
+	bool orientation_known;
 	bool pipe3_ready;
 	enum typec_orientation pipe3_orientation;
 };
@@ -1561,6 +1563,8 @@ static int exynos850_usbdrd_utmi_init(struct exynos5_usbdrd_phy *phy_drd)
 		reg |= CLKRST_PHY20_SW_POR_SEL;
 		reg |= CLKRST_PHY_RESET_SEL;
 	}
+	/* Bootloader firmware can leave the link PCLK mux selected. */
+	reg &= ~CLKRST_LINK_PCLK_SEL;
 	reg |= CLKRST_PHY_SW_RST;
 	writel(reg, regs_base + EXYNOS850_DRD_CLKRST);
 
@@ -1580,7 +1584,11 @@ static int exynos850_usbdrd_utmi_init(struct exynos5_usbdrd_phy *phy_drd)
 	reg |= FIELD_PREP(LINKCTRL_BUS_FILTER_BYPASS, 0xf);
 	writel(reg, regs_base + EXYNOS850_DRD_LINKCTRL);
 
-	if (!phy_drd->sw) {
+	/*
+	 * Until the Type-C switch reports an orientation, force VBUS valid so
+	 * the controller can initialize before the TCPC driver has probed.
+	 */
+	if (!phy_drd->sw || !phy_drd->orientation_known) {
 		reg = readl(regs_base + EXYNOS850_DRD_UTMI);
 		reg |= UTMI_FORCE_BVALID | UTMI_FORCE_VBUSVALID;
 		writel(reg, regs_base + EXYNOS850_DRD_UTMI);
@@ -1823,8 +1831,8 @@ static int exynos5_usbdrd_phy_clk_handle(struct exynos5_usbdrd_phy *phy_drd)
 	struct clk *ref_clk;
 	unsigned long ref_rate;
 
-	phy_drd->clks = devm_kcalloc(phy_drd->dev, phy_drd->drv_data->n_clks,
-				     sizeof(*phy_drd->clks), GFP_KERNEL);
+	phy_drd->clks = devm_kzalloc_objs(phy_drd->dev, *phy_drd->clks,
+					  phy_drd->drv_data->n_clks);
 	if (!phy_drd->clks)
 		return -ENOMEM;
 
@@ -1837,10 +1845,9 @@ static int exynos5_usbdrd_phy_clk_handle(struct exynos5_usbdrd_phy *phy_drd)
 		return dev_err_probe(phy_drd->dev, ret,
 				     "failed to get phy clock(s)\n");
 
-	phy_drd->core_clks = devm_kcalloc(phy_drd->dev,
-					  phy_drd->drv_data->n_core_clks,
-					  sizeof(*phy_drd->core_clks),
-					  GFP_KERNEL);
+	phy_drd->core_clks = devm_kzalloc_objs(phy_drd->dev,
+					       *phy_drd->core_clks,
+					       phy_drd->drv_data->n_core_clks);
 	if (!phy_drd->core_clks)
 		return -ENOMEM;
 
@@ -1920,6 +1927,7 @@ static int exynos5_usbdrd_orien_sw_set(struct typec_switch_dev *sw,
 		}
 
 		phy_drd->orientation = orientation;
+		phy_drd->orientation_known = true;
 
 		/*
 		 * The PIPE3 phy muxes the SuperSpeed lanes at init. When it was
@@ -3005,7 +3013,7 @@ static int exynos5_usbdrd_phy_probe(struct platform_device *pdev)
 	int i, ret;
 	int channel;
 
-	phy_drd = devm_kzalloc(dev, sizeof(*phy_drd), GFP_KERNEL);
+	phy_drd = devm_kzalloc_obj(dev, *phy_drd);
 	if (!phy_drd)
 		return -ENOMEM;
 
@@ -3076,10 +3084,8 @@ static int exynos5_usbdrd_phy_probe(struct platform_device *pdev)
 		dev_dbg(dev, "Not a multi-controller usbdrd phy\n");
 
 	/* Get regulators */
-	phy_drd->regulators = devm_kcalloc(dev,
-					   drv_data->n_regulators,
-					   sizeof(*phy_drd->regulators),
-					   GFP_KERNEL);
+	phy_drd->regulators = devm_kzalloc_objs(dev, *phy_drd->regulators,
+						drv_data->n_regulators);
 	if (!phy_drd->regulators)
 		return -ENOMEM;
 	regulator_bulk_set_supply_names(phy_drd->regulators,

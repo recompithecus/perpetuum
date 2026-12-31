@@ -4,9 +4,11 @@
  * Copyright (C) 2017 Linaro Ltd.
  */
 #include <linux/clk.h>
+#include <linux/dma-mapping.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <media/v4l2-ioctl.h>
 #include <media/v4l2-event.h>
@@ -20,6 +22,8 @@
 #include "helpers.h"
 #include "vdec.h"
 #include "pm_helpers.h"
+
+#define VDEC_EOS_BUF_SIZE	SZ_4K
 
 /*
  * Three resons to keep MPLANE formats (despite that the number of planes
@@ -222,12 +226,19 @@ vdec_try_fmt_common(struct venus_inst *inst, struct v4l2_format *f)
 
 	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		unsigned int stride = pixmp->width;
+		u32 align = 128;
 
 		if (pixmp->pixelformat == V4L2_PIX_FMT_P010)
 			stride *= 2;
 
+		if (pixmp->pixelformat == V4L2_PIX_FMT_NV12) {
+			align = venus_helper_get_opb_stride_align(inst);
+			szimage = venus_helper_get_nv12_framesz(inst, pixmp->width,
+								pixmp->height);
+		}
+
 		pfmt[0].sizeimage = szimage;
-		pfmt[0].bytesperline = ALIGN(stride, 128);
+		pfmt[0].bytesperline = ALIGN(stride, align);
 	} else {
 		pfmt[0].sizeimage = clamp_t(u32, pfmt[0].sizeimage, 0, SZ_8M);
 		pfmt[0].sizeimage = max(pfmt[0].sizeimage, szimage);
@@ -249,6 +260,16 @@ static int vdec_try_fmt(struct file *file, void *fh, struct v4l2_format *f)
 static int vdec_check_src_change(struct venus_inst *inst)
 {
 	int ret;
+
+	/*
+	 * FFmpeg queries the CAPTURE format right after it queues bytestream
+	 * and drops the packet it holds when that fails: give the firmware
+	 * time to parse the header before answering.
+	 */
+	if (inst->subscriptions & V4L2_EVENT_SOURCE_CHANGE &&
+	    inst->codec_state == VENUS_DEC_STATE_INIT && !inst->reconfig)
+		wait_event_timeout(inst->reconf_wait, inst->reconfig,
+				   msecs_to_jiffies(1000));
 
 	if (inst->subscriptions & V4L2_EVENT_SOURCE_CHANGE &&
 	    inst->codec_state == VENUS_DEC_STATE_INIT &&
@@ -383,6 +404,10 @@ static int vdec_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
 		inst->fmt_cap = fmt;
 		inst->output2_buf_size =
 			venus_helper_get_framesz(pixfmt_cap, orig_pixmp.width, orig_pixmp.height);
+		if (pixfmt_cap == V4L2_PIX_FMT_NV12)
+			inst->output2_buf_size =
+				venus_helper_get_nv12_framesz(inst, orig_pixmp.width,
+							      orig_pixmp.height);
 	}
 
 	return 0;
@@ -574,10 +599,28 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
 		 * avoids misapplying this quirk and breaking VP9 decode on SC7280.
 		 */
 
-		if (IS_IRIS2(inst->core) && is_fw_rev_or_older(inst->core, 1, 0, 87))
+		if (IS_IRIS2(inst->core) && is_fw_rev_or_older(inst->core, 1, 0, 87)) {
 			fdata.device_addr = 0;
-		else
-			fdata.device_addr = 0xdeadb000;
+		} else {
+			/*
+			 * Firmware may validate the address of the EOS buffer,
+			 * so hand it a real one rather than a made-up address.
+			 */
+			if (!inst->eos_va) {
+				inst->eos_va = dma_alloc_attrs(inst->core->dev,
+							       VDEC_EOS_BUF_SIZE,
+							       &inst->eos_da,
+							       GFP_KERNEL,
+							       DMA_ATTR_NO_KERNEL_MAPPING);
+				if (!inst->eos_va) {
+					ret = -ENOMEM;
+					goto unlock;
+				}
+			}
+
+			fdata.device_addr = inst->eos_da;
+			fdata.alloc_len = VDEC_EOS_BUF_SIZE;
+		}
 
 		ret = hfi_session_process_buf(inst, &fdata);
 
@@ -732,7 +775,7 @@ static int vdec_set_work_route(struct venus_inst *inst)
 	u32 ptype = HFI_PROPERTY_PARAM_WORK_ROUTE;
 	struct hfi_video_work_route wr;
 
-	if (!(IS_IRIS2(inst->core) || IS_IRIS2_1(inst->core)))
+	if (!(IS_IRIS1(inst->core) || IS_IRIS2(inst->core) || IS_IRIS2_1(inst->core)))
 		return 0;
 
 	wr.video_work_route = inst->core->res->num_vpp_pipes;
@@ -783,8 +826,14 @@ static int vdec_output_conf(struct venus_inst *inst)
 
 	inst->output_buf_size =
 			venus_helper_get_framesz_raw(out_fmt, width, height);
+	if (out_fmt == HFI_COLOR_FORMAT_NV12)
+		inst->output_buf_size =
+			venus_helper_get_nv12_framesz(inst, width, height);
 	inst->output2_buf_size =
 			venus_helper_get_framesz_raw(out2_fmt, width, height);
+	if (out2_fmt == HFI_COLOR_FORMAT_NV12)
+		inst->output2_buf_size =
+			venus_helper_get_nv12_framesz(inst, width, height);
 
 	if (is_ubwc_fmt(out_fmt)) {
 		inst->opb_buftype = HFI_BUFFER_OUTPUT2;
@@ -833,8 +882,15 @@ static int vdec_output_conf(struct venus_inst *inst)
 		if (ret)
 			return ret;
 
-		if (bufreq.size > inst->output_buf_size)
-			return -EINVAL;
+		/*
+		 * The driver allocates the DPB, so it can take the size the
+		 * firmware asks for; the output buffers come from user space.
+		 */
+		if (bufreq.size > inst->output_buf_size) {
+			if (inst->dpb_buftype != HFI_BUFFER_OUTPUT)
+				return -EINVAL;
+			inst->output_buf_size = bufreq.size;
+		}
 
 		if (inst->dpb_fmt) {
 			ret = venus_helper_get_bufreq(inst, HFI_BUFFER_OUTPUT2,
@@ -842,8 +898,11 @@ static int vdec_output_conf(struct venus_inst *inst)
 			if (ret)
 				return ret;
 
-			if (bufreq.size > inst->output2_buf_size)
-				return -EINVAL;
+			if (bufreq.size > inst->output2_buf_size) {
+				if (inst->dpb_buftype != HFI_BUFFER_OUTPUT2)
+					return -EINVAL;
+				inst->output2_buf_size = bufreq.size;
+			}
 		}
 
 		if (inst->output2_buf_size) {
@@ -889,6 +948,25 @@ static int vdec_session_init(struct venus_inst *inst)
 deinit:
 	hfi_session_deinit(inst);
 	return ret;
+}
+
+/*
+ * Tell the IRIS1 firmware how many DPB buffers it really gets, as the
+ * downstream driver does, rather than VB2_MAX_FRAME.
+ */
+static unsigned int vdec_dpb_count(struct venus_inst *inst)
+{
+	enum hfi_version ver = inst->core->res->hfi_version;
+	struct hfi_buffer_requirements bufreq;
+
+	if (!IS_IRIS1(inst->core) || !inst->dpb_fmt ||
+	    inst->dpb_buftype != HFI_BUFFER_OUTPUT)
+		return VB2_MAX_FRAME;
+
+	if (venus_helper_get_bufreq(inst, HFI_BUFFER_OUTPUT, &bufreq))
+		return VB2_MAX_FRAME;
+
+	return hfi_bufreq_get_count_min(&bufreq, ver);
 }
 
 static int vdec_num_buffers(struct venus_inst *inst, unsigned int *in_num,
@@ -989,6 +1067,9 @@ static int vdec_queue_setup(struct vb2_queue *q,
 		sizes[0] = venus_helper_get_framesz(inst->fmt_cap->pixfmt,
 						    inst->width,
 						    inst->height);
+		if (inst->fmt_cap->pixfmt == V4L2_PIX_FMT_NV12)
+			sizes[0] = venus_helper_get_nv12_framesz(inst, inst->width,
+								 inst->height);
 		inst->output_buf_size = sizes[0];
 		*num_buffers = max(*num_buffers, out_num);
 		inst->num_output_bufs = *num_buffers;
@@ -1063,7 +1144,7 @@ reconfigure:
 		return ret;
 
 	ret = venus_helper_set_num_bufs(inst, inst->num_input_bufs,
-					VB2_MAX_FRAME, VB2_MAX_FRAME);
+					vdec_dpb_count(inst), VB2_MAX_FRAME);
 	if (ret)
 		return ret;
 
@@ -1163,7 +1244,7 @@ static int vdec_start_output(struct venus_inst *inst)
 		return ret;
 
 	ret = venus_helper_set_num_bufs(inst, inst->num_input_bufs,
-					VB2_MAX_FRAME, VB2_MAX_FRAME);
+					vdec_dpb_count(inst), VB2_MAX_FRAME);
 	if (ret)
 		return ret;
 
@@ -1763,6 +1844,9 @@ static int vdec_close(struct file *file)
 	cancel_work_sync(&inst->delayed_process_work);
 	venus_close_common(inst, file);
 	ida_destroy(&inst->dpb_ids);
+	if (inst->eos_va)
+		dma_free_attrs(inst->core->dev, VDEC_EOS_BUF_SIZE, inst->eos_va,
+			       inst->eos_da, DMA_ATTR_NO_KERNEL_MAPPING);
 	vdec_pm_put(inst, false);
 
 	kfree(inst);

@@ -25,6 +25,7 @@
 #include <linux/pinctrl/pinconf-generic.h>
 #include <linux/pinctrl/pinconf.h>
 #include <linux/pinctrl/pinmux.h>
+#include <linux/pinctrl/qcom-wake.h>
 
 #include <linux/soc/qcom/irq.h>
 
@@ -759,7 +760,7 @@ static int msm_gpio_init_valid_mask(struct gpio_chip *gc,
 	if (ret > ngpios)
 		return -EINVAL;
 
-	tmp = kmalloc_array(len, sizeof(*tmp), GFP_KERNEL);
+	tmp = kmalloc_objs(*tmp, len);
 	if (!tmp)
 		return -ENOMEM;
 
@@ -1492,8 +1493,7 @@ static int msm_gpio_init(struct msm_pinctrl *pctrl)
 	girq->parent_handler = msm_gpio_irq_handler;
 	girq->fwnode = dev_fwnode(pctrl->dev);
 	girq->num_parents = 1;
-	girq->parents = devm_kcalloc(pctrl->dev, 1, sizeof(*girq->parents),
-				     GFP_KERNEL);
+	girq->parents = devm_kzalloc_objs(pctrl->dev, *girq->parents, 1);
 	if (!girq->parents)
 		return -ENOMEM;
 	girq->default_type = IRQ_TYPE_NONE;
@@ -1601,6 +1601,36 @@ SIMPLE_DEV_PM_OPS(msm_pinctrl_dev_pm_ops, msm_pinctrl_suspend,
 
 EXPORT_SYMBOL(msm_pinctrl_dev_pm_ops);
 
+int msm_pin_wake(struct device *dev, unsigned int pin, bool enable)
+{
+	struct msm_pinctrl *pctrl = dev_get_drvdata(dev);
+	const struct msm_pingroup *g;
+	unsigned long flags;
+	u32 val;
+
+	if (!pctrl || pin >= pctrl->soc->ngpios)
+		return -EINVAL;
+	g = &pctrl->soc->groups[pin];
+	if (!g->intr_wakeup_present_bit)
+		return -EOPNOTSUPP;
+
+	raw_spin_lock_irqsave(&pctrl->lock, flags);
+	val = msm_readl_intr_cfg(pctrl, g);
+	if (!(val & BIT(g->intr_wakeup_present_bit))) {
+		raw_spin_unlock_irqrestore(&pctrl->lock, flags);
+		return -EOPNOTSUPP;
+	}
+	if (enable)
+		val |= BIT(g->intr_wakeup_enable_bit);
+	else
+		val &= ~BIT(g->intr_wakeup_enable_bit);
+	msm_writel_intr_cfg(val, pctrl, g);
+	raw_spin_unlock_irqrestore(&pctrl->lock, flags);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(msm_pin_wake);
+
 int msm_pinctrl_probe(struct platform_device *pdev,
 		      const struct msm_pinctrl_soc_data *soc_data)
 {
@@ -1610,7 +1640,7 @@ int msm_pinctrl_probe(struct platform_device *pdev,
 	int ret;
 	int i;
 
-	pctrl = devm_kzalloc(&pdev->dev, sizeof(*pctrl), GFP_KERNEL);
+	pctrl = devm_kzalloc_obj(&pdev->dev, *pctrl);
 	if (!pctrl)
 		return -ENOMEM;
 

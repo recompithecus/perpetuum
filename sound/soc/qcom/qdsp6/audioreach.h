@@ -34,6 +34,8 @@ struct q6apm_graph;
 #define MODULE_ID_AUDIO_DAM_BUFFER	0x07001020
 #define MODULE_ID_CODEC_DMA_SINK	0x07001023
 #define MODULE_ID_CODEC_DMA_SOURCE	0x07001024
+#define MODULE_ID_SLIMBUS_SINK		0x07001029
+#define MODULE_ID_SLIMBUS_SOURCE	0x0700102A
 #define MODULE_ID_FLAC_DEC		0x0700102F
 #define MODULE_ID_SMECNS_V2		0x07001031
 #define MODULE_ID_MP3_DECODE		0x0700103B
@@ -913,6 +915,17 @@ struct param_id_codec_dma_intf_cfg {
 	uint32_t active_channels_mask;
 } __packed;
 
+#define PARAM_ID_SLIMBUS_CONFIG			0x08001068
+#define AR_SLIMBUS_MAX_CHANNELS			8
+#define AR_SLIMBUS_UNUSED_CHAN			0x80
+#define AR_SLIMBUS_BT_SCO_TX_CHAN		0xEA
+#define AR_SLIMBUS_BT_SCO_RX_CHAN		0xEB
+
+struct param_id_slimbus_cfg {
+	uint32_t slimbus_dev_id;
+	uint8_t shared_channel_mapping[AR_SLIMBUS_MAX_CHANNELS];
+} __packed;
+
 struct audio_hw_clk_cfg {
 	uint32_t clock_id;
 	uint32_t clock_freq;
@@ -1175,14 +1188,19 @@ struct audioreach_module_config {
 };
 
 /* Packet Allocation routines */
-void *audioreach_alloc_apm_cmd_pkt(int pkt_size, uint32_t opcode, uint32_t
-				    token);
+static inline u16 audioreach_gpr_dest_domain(gpr_device_t *gdev)
+{
+	return gdev && gdev->domain_id ? gdev->domain_id : GPR_DOMAIN_ID_ADSP;
+}
+
+void *audioreach_alloc_apm_cmd_pkt(int pkt_size, uint32_t opcode,
+				   uint32_t token);
 void audioreach_set_default_channel_mapping(u8 *ch_map, int num_channels);
 void *audioreach_alloc_cmd_pkt(int payload_size, uint32_t opcode,
 			       uint32_t token, uint32_t src_port,
 			       uint32_t dest_port);
 void *audioreach_alloc_apm_pkt(int pkt_size, uint32_t opcode, uint32_t token,
-				uint32_t src_port);
+			       uint32_t src_port);
 void *audioreach_alloc_pkt(int payload_size, uint32_t opcode,
 			   uint32_t token, uint32_t src_port,
 			   uint32_t dest_port);
@@ -1193,14 +1211,17 @@ int audioreach_tplg_init(struct snd_soc_component *component);
 
 /* Module specific */
 void audioreach_graph_free_buf(struct q6apm_graph *graph);
-int audioreach_send_cmd_sync(struct device *dev, gpr_device_t *gdev, struct gpr_ibasic_rsp_result_t *result,
-			     struct mutex *cmd_lock, gpr_port_t *port, wait_queue_head_t *cmd_wait,
-			     const struct gpr_pkt *pkt, uint32_t rsp_opcode);
+int audioreach_send_cmd_sync(struct device *dev, gpr_device_t *gdev,
+			     struct gpr_ibasic_rsp_result_t *result,
+			     struct mutex *cmd_lock, gpr_port_t *port,
+			     wait_queue_head_t *cmd_wait,
+			     struct gpr_pkt *pkt, uint32_t rsp_opcode);
 int audioreach_send_cmd_sync_status(struct device *dev, gpr_device_t *gdev,
 				    struct gpr_ibasic_rsp_result_t *result, struct mutex *cmd_lock,
 				    gpr_port_t *port, wait_queue_head_t *cmd_wait,
-				    const struct gpr_pkt *pkt, u32 rsp_opcode, u32 *dsp_status);
-int audioreach_graph_send_cmd_sync(struct q6apm_graph *graph, const struct gpr_pkt *pkt,
+				    struct gpr_pkt *pkt, u32 rsp_opcode, u32 *dsp_status);
+int audioreach_graph_send_cmd_sync(struct q6apm_graph *graph,
+				   struct gpr_pkt *pkt,
 				   uint32_t rsp_opcode);
 int audioreach_voice_set_vsid(struct q6apm_graph *graph, u32 vsid);
 int audioreach_voice_set_tx_channels(struct q6apm_graph *graph, u32 vsid, u32 channels);

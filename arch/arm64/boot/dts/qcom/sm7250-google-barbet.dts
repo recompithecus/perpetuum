@@ -59,6 +59,7 @@
 			stock-compatible = "google,barbet-sm7250";
 			stock-model = "Google Inc. MSM sm7250 v2 Barbet MP";
 			keep-initrd;
+			keep-bootargs = "androidboot.slot_suffix=";
 
 			/*
 			 * The bootloader passes the phone's own addresses as
@@ -131,7 +132,9 @@
 
 	barbet_battery {
 		compatible = "google,barbet-battery";
-		io-channels = <&pm7250b_adc 0x84>;
+		io-channels = <&pm7250b_adc ADC5_VBAT_SNS>,
+			      <&pm7250b_adc ADC5_BAT_THERM_100K_PU>;
+		io-channel-names = "vbat", "temp";
 		monitored-battery = <&battery>;
 		power-supplies = <&pm7250b_charger>;
 		google,qgauge = <&pm7250b 0x4800>;
@@ -177,6 +180,18 @@
 		qcom,tx-device = <&wcd_tx>;
 
 		#sound-dai-cells = <1>;
+	};
+
+	/* The main camera's focus coil supply, CAMERA_REAR_VCM_EN on PM7250B GPIO 11 */
+	cam_vaf: regulator-cam-vaf {
+		compatible = "regulator-fixed";
+		regulator-name = "cam_vaf";
+		regulator-min-microvolt = <2850000>;
+		regulator-max-microvolt = <2850000>;
+		gpio = <&pm7250b_gpios 11 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		pinctrl-0 = <&cam_vaf_en>;
+		pinctrl-names = "default";
 	};
 
 	vph_pwr: regulator-vph-pwr {
@@ -498,12 +513,10 @@
 };
 
 &usb_1 {
-	status = "okay";
-};
-
-&usb_1_dwc3 {
 	dr_mode = "otg";
 	maximum-speed = "high-speed";
+
+	status = "okay";
 };
 
 &usb_1_hsphy {
@@ -598,6 +611,13 @@
 		bias-high-impedance;
 	};
 
+	cam_vaf_en: cam-vaf-en-state {
+		pins = "gpio11";
+		function = "normal";
+		power-source = <0>;
+		bias-disable;
+	};
+
 	drv2624_rst: drv2624-rst-state {
 		pins = "gpio1";
 		function = "normal";
@@ -665,14 +685,9 @@
 	status = "okay";
 };
 
-/*
- * No driver binds qcom,sm7250-videocc yet. While it stays unbound,
- * rpmhpd never reaches sync_state and holds CX and MX at their highest
- * level, awake and in suspend, so CX never collapses. Venus, its only
- * consumer, is disabled in the SoC dtsi.
- */
-&videocc {
-	status = "disabled";
+&venus {
+	firmware-name = "qcom/sm7250/google/barbet/venus.mdt";
+	status = "okay";
 };
 
 &wifi {
@@ -799,6 +814,19 @@
 			    <&pri_tdm_active>, <&pri_tdm_ws_active>,
 			    <&pri_tdm_din_active>, <&pri_tdm_dout_active>;
 	};
+
+	/*
+	 * ST54J: an ST21NFCD NFC controller with an embedded secure element.
+	 * The secure element has its own SPI link, which is not described here.
+	 */
+	nfc@8 {
+		compatible = "st,st54j-nfc";
+		reg = <0x08>;
+		interrupts-extended = <&tlmm 34 IRQ_TYPE_EDGE_RISING>;
+		reset-gpios = <&tlmm 12 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&nfc_irq_default>, <&nfc_reset_default>;
+	};
 };
 
 &i2c9 {
@@ -813,6 +841,10 @@
 		reset-gpios = <&pm7250b_gpios 1 GPIO_ACTIVE_HIGH>;
 		ti,rated-voltage = /bits/ 8 <109>;
 		ti,odclamp-voltage = /bits/ 8 <161>;
+		/* As stock: open loop at 155 Hz, drive time for 172 Hz */
+		ti,lra-frequency-hz = <172>;
+		ti,ol-lra-frequency-hz = <155>;
+		ti,open-loop;
 	};
 
 	speaker_amp: tas256x@4c {
@@ -1219,6 +1251,20 @@
 		output-low;
 	};
 
+	nfc_irq_default: nfc-irq-default-state {
+		pins = "gpio34";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	nfc_reset_default: nfc-reset-default-state {
+		pins = "gpio12";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
 	rt5514_reset: rt5514-reset-state {
 		pins = "gpio91";
 		function = "gpio";
@@ -1316,11 +1362,11 @@
 		swctrl-gpios = <&tlmm 73 GPIO_ACTIVE_HIGH>;
 		max-speed = <3200000>;
 		/*
-		 * In-band sleep works, but the controller does not wake
-		 * from deep sleep: after about two seconds idle it no
-		 * longer acknowledges the host's wake byte.
+		 * In deep sleep the controller ignores the in-band wake
+		 * byte and wakes on its RX held low, as the stock HAL
+		 * wakes it.
 		 */
-		qcom,no-deep-sleep;
+		qcom,rxd-wakeup;
 	};
 };
 
@@ -1747,6 +1793,8 @@
 		vdig-supply = <&slg51000_ldo6>;
 		vif-supply = <&slg51000_ldo7>;
 
+		lens-focus = <&imx363_lens>;
+
 		port {
 			imx363_ep: endpoint {
 				clock-lanes = <0>;
@@ -1755,6 +1803,18 @@
 				remote-endpoint = <&csiphy0_ep>;
 			};
 		};
+	};
+
+	/*
+	 * The module's LC898129 drives the focus coil (and the stabilisation,
+	 * left to its own program). Its logic runs from the module's custom
+	 * rail, which stays on.
+	 */
+	imx363_lens: camera-lens@3b {
+		compatible = "onnn,lc898129";
+		reg = <0x3b>;
+		vaf-supply = <&cam_vaf>;
+		vdd-supply = <&slg51000_ldo4>;
 	};
 };
 
