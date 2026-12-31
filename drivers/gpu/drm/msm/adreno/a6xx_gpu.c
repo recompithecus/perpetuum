@@ -2679,7 +2679,15 @@ static int a6xx_set_supported_hw(struct device *dev, struct a6xx_gpu *a6xx_gpu,
 	 * fine
 	 */
 	if (ret == -ENOENT) {
-		return 0;
+		if (!IS_ENABLED(CONFIG_GTS6LWIFI))
+			return 0;
+		/*
+		 * gts6lwifi: no speed-bin nvmem cell is wired up, but every
+		 * sm8150 GPU OPP is gated by opp-supported-hw. Returning here
+		 * leaves no usable OPP. Treat the part as bin 0, the standard
+		 * SM8150, and carry on.
+		 */
+		speedbin = 0;
 	} else if (ret) {
 		dev_err_probe(dev, ret,
 			      "failed to read speed-bin. Some OPPs may not be supported by hardware\n");
