@@ -4,6 +4,7 @@
  */
 
 #include <linux/firmware.h>
+#include <linux/firmware/qcom/qcom_pas.h>
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/of_address.h>
 #include <linux/of_reserved_mem.h>
@@ -67,7 +68,7 @@ static int iris_load_fw_to_memory(struct iris_core *core, const char *fw_name)
 
 	dev_info(dev, "firmware image copied; starting PAS authentication (id %u)\n",
 		 pas_id);
-	ret = qcom_scm_pas_auth_and_reset(pas_id);
+	ret = qcom_pas_auth_and_reset(pas_id);
 	dev_info(dev, "PAS authentication returned %d\n", ret);
 
 	return ret;
@@ -101,7 +102,7 @@ int iris_fw_load(struct iris_core *core)
 					     cp_config->cp_nonpixel_size);
 	if (ret) {
 		dev_err(core->dev, "protect memory failed\n");
-		qcom_scm_pas_shutdown(core->iris_platform_data->pas_id);
+		qcom_pas_shutdown(core->iris_platform_data->pas_id);
 		return ret;
 	}
 
@@ -110,10 +111,10 @@ int iris_fw_load(struct iris_core *core)
 
 int iris_fw_unload(struct iris_core *core)
 {
-	return qcom_scm_pas_shutdown(core->iris_platform_data->pas_id);
+	return qcom_pas_shutdown(core->iris_platform_data->pas_id);
 }
 
 int iris_set_hw_state(struct iris_core *core, bool resume)
 {
-	return qcom_scm_set_remote_state(resume, 0);
+	return qcom_pas_set_remote_state(resume, 0);
 }
