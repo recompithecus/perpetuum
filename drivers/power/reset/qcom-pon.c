@@ -240,8 +240,7 @@ static int qcom_pon_probe(struct platform_device *pdev)
 	}
 
 	if (IS_ENABLED(CONFIG_GTS6LWIFI)) {
-		/* Priority 1 so this runs before msm-poweroff's notifier, which may be
-		 * asked to release PS_HOLD and needs the type already selected. */
+		/* Select the type before device shutdown; PS_HOLD drops at syscore. */
 		pon->reboot_nb.notifier_call = qcom_pon_reboot_notify;
 		pon->reboot_nb.priority = 1;
 		error = devm_register_reboot_notifier(&pdev->dev, &pon->reboot_nb);

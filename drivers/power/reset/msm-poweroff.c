@@ -6,82 +6,49 @@
 #include <linux/err.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
+#include <linux/kexec.h>
 #include <linux/io.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/module.h>
 #include <linux/reboot.h>
 #include <linux/pm.h>
+#include <linux/slab.h>
+#include <linux/syscore_ops.h>
 
 static void __iomem *msm_ps_hold;
 
 /*
- * Diagnostic. device_shutdown() tears down simpledrm, so by the time a sys-off
- * handler runs the console is frozen on its last frame and nothing it prints is
- * ever visible - not even the kernel's own "reboot: Power down". Setting this
- * releases PS_HOLD from the reboot notifier instead, which runs BEFORE
- * device_shutdown(), so if releasing PS_HOLD cuts power the machine dies right
- * there, and if it does not we get to see that said so on screen.
- *
- * Safe at that point in the sequence: systemd has already unmounted, remounted
- * read-only and synced before it calls reboot().
- *
- *   echo 1 > /sys/module/msm_poweroff/parameters/early_release
+ * The S6 PMIC selects shutdown or warm reset in the reboot notifier,
+ * while SPMI is available. Wait for USB boost and storage shutdown before
+ * releasing PS_HOLD. ARM64 halt has no sys-off chain, and EFI may precede
+ * restart handlers, so use the common point before machine_*().
  */
-static bool early_release = true;
-module_param(early_release, bool, 0644);
-MODULE_PARM_DESC(early_release,
-		 "Release PS_HOLD from the reboot notifier, before the console dies");
-
-static int msm_reboot_notify(struct notifier_block *nb, unsigned long action,
-			     void *data)
+static void msm_ps_hold_shutdown(void *data)
 {
-	const char *what;
+	if (kexec_is_in_progress())
+		return;
 
-	switch (action) {
-	case SYS_POWER_OFF:
-		what = "power off";
-		break;
-	case SYS_RESTART:
-		what = "restart";
-		break;
-	case SYS_HALT:
-		what = "halt";
+	switch (system_state) {
+	case SYSTEM_POWER_OFF:
+	case SYSTEM_RESTART:
+	case SYSTEM_HALT:
+		writel(0, msm_ps_hold);
+		mdelay(5000);
+		pr_emerg("msm-poweroff: PS_HOLD did not cut power; falling back\n");
 		break;
 	default:
-		return NOTIFY_DONE;
+		break;
 	}
+}
 
-	pr_emerg("msm-poweroff: %s requested, early_release=%d\n",
-		 what, early_release);
+static const struct syscore_ops msm_ps_hold_ops = {
+	.shutdown = msm_ps_hold_shutdown,
+};
 
-	if (!early_release)
-		return NOTIFY_DONE;
-
-	/*
-	 * Both paths go out through PS_HOLD, and both do it HERE rather than
-	 * from a sys-off handler, because everything after this point on this
-	 * board is unreliable: device_shutdown() runs next and takes simpledrm
-	 * with it, so nothing printed later is ever visible, and something in
-	 * that stretch intermittently hangs - a reboot would sit forever on
-	 * "Rebooting." having already got this far, and a power off never cut
-	 * power at all.
-	 *
-	 * qcom-pon has already selected what the release MEANS, from its own
-	 * notifier at a higher priority: shutdown for a power off (with SMPL
-	 * disarmed so the PMIC does not immediately power back up), warm reset
-	 * for a restart.
-	 *
-	 * Safe here: systemd has already unmounted, remounted read-only and
-	 * synced before it called reboot(). Devices do not get their shutdown
-	 * callbacks, which is the price of not hanging.
-	 */
-	pr_emerg("msm-poweroff: releasing PS_HOLD now\n");
-	writel(0, msm_ps_hold);
-	mdelay(5000);
-	pr_emerg("msm-poweroff: PS_HOLD released and nothing happened\n");
-
-	return NOTIFY_DONE;
+static void msm_ps_hold_unregister(void *data)
+{
+	unregister_syscore(data);
 }
 
 static int do_msm_poweroff(struct sys_off_data *data)
@@ -103,11 +70,6 @@ static int do_msm_poweroff(struct sys_off_data *data)
 	return NOTIFY_DONE;
 }
 
-static struct notifier_block msm_reboot_nb = {
-	.notifier_call = msm_reboot_notify,
-	.priority = 0,	/* after qcom-pon has selected the PS_HOLD type */
-};
-
 static int msm_restart_probe(struct platform_device *pdev)
 {
 	int ret;
@@ -117,7 +79,14 @@ static int msm_restart_probe(struct platform_device *pdev)
 		return PTR_ERR(msm_ps_hold);
 
 	if (IS_ENABLED(CONFIG_GTS6LWIFI)) {
-		ret = devm_register_reboot_notifier(&pdev->dev, &msm_reboot_nb);
+		struct syscore *sc;
+
+		sc = devm_kzalloc(&pdev->dev, sizeof(*sc), GFP_KERNEL);
+		if (!sc)
+			return -ENOMEM;
+		sc->ops = &msm_ps_hold_ops;
+		register_syscore(sc);
+		ret = devm_add_action_or_reset(&pdev->dev, msm_ps_hold_unregister, sc);
 		if (ret)
 			return ret;
 	}
