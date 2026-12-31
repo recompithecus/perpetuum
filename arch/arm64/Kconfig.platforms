@@ -341,6 +341,13 @@ config ARCH_QCOM
 	help
 	  This enables support for the ARMv8 based Qualcomm chipsets.
 
+config GTS6LWIFI
+	bool "Samsung Galaxy Tab S6 Wi-Fi (SM-T860) dedicated kernel"
+	depends on ARCH_QCOM
+	help
+	  Select the S6 firmware workarounds, sound card and legacy Iris
+	  implementation. Only enable for a single-board gts6lwifi image.
+
 config ARCH_REALTEK
 	bool "Realtek Platforms"
 	select RESET_CONTROLLER
