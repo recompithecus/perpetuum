@@ -325,6 +325,17 @@ config QCOM_PBS
 	  This module provides the APIs to the client drivers that wants to send the
 	  PBS trigger event to the PBS RAM.
 
+config SAMSUNG_GTS9UWIFI_SEC_LOG
+	bool "Samsung SM-X910 persistent early console"
+	depends on ARCH_QCOM
+	help
+	  Store the kernel console in the Samsung sec_log_buf reserved-memory
+	  ring used by the bootloader and recovery.  This is a bring-up aid for
+	  the Galaxy Tab S9 Ultra Wi-Fi: after a warm reset, its TWRP recovery
+	  can expose the previous mainline printk stream as /proc/last_kmsg.
+
+	  Say Y only for the SM-X910 bring-up kernel.
+
 endif
 
 # Options selected by other drivers from different subsystems must be outside
