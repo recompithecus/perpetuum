@@ -252,6 +252,10 @@ static int qcom_ipcc_setup_mbox(struct qcom_ipcc *ipcc,
 		}
 	}
 
+	/* Late-created SM-X910 DSP endpoints are absent from the initial DT. */
+	if (of_machine_is_compatible("samsung,gts9uwifi"))
+		ipcc->num_chans = max(ipcc->num_chans, 48);
+
 	/* If no clients are found, skip registering as a mbox controller */
 	if (!ipcc->num_chans)
 		return 0;
@@ -294,6 +298,7 @@ static int qcom_ipcc_probe(struct platform_device *pdev)
 {
 	struct qcom_ipcc *ipcc;
 	u32 config_value;
+	unsigned long irqflags = IRQF_TRIGGER_HIGH | IRQF_NO_THREAD;
 	int ret;
 
 	ipcc = devm_kzalloc_obj(&pdev->dev, *ipcc);
@@ -331,9 +336,12 @@ static int qcom_ipcc_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_mbox;
 
+	/* Mask IPCC DSP traffic during SM-X910 system suspend. */
+	if (!of_machine_is_compatible("samsung,gts9uwifi"))
+		irqflags |= IRQF_NO_SUSPEND;
+
 	ret = devm_request_irq(&pdev->dev, ipcc->irq, qcom_ipcc_irq_fn,
-			       IRQF_TRIGGER_HIGH | IRQF_NO_SUSPEND |
-			       IRQF_NO_THREAD, dev_name(&pdev->dev), ipcc);
+			       irqflags, dev_name(&pdev->dev), ipcc);
 	if (ret < 0)
 		goto err_mbox;
 

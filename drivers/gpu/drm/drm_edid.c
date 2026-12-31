@@ -97,6 +97,8 @@ enum drm_edid_internal_quirk {
 	EDID_QUIRK_NON_DESKTOP,
 	/* Cap the DSC target bitrate to 15bpp */
 	EDID_QUIRK_CAP_DSC_15BPP,
+	/* Native resolution works at 60 Hz, but the EDID does not list it */
+	EDID_QUIRK_NATIVE_60HZ,
 };
 
 #define MICROSOFT_IEEE_OUI	0xca125c
@@ -184,6 +186,13 @@ static const struct edid_quirk {
 } edid_quirk_list[] = {
 	/* Acer AL1706 */
 	EDID_QUIRK('A', 'C', 'R', 44358, BIT(EDID_QUIRK_PREFER_LARGE_60)),
+
+	/*
+	 * YMK EM160TP-A, a 16" 2880x1800 portable monitor, lists its native
+	 * resolution only at 50, 100 and 120 Hz, and its range limits
+	 * (230-230 kHz horizontal) keep modes from being inferred.
+	 */
+	EDID_QUIRK('Y', 'M', 'K', 0x477a, BIT(EDID_QUIRK_NATIVE_60HZ)),
 	/* Acer F51 */
 	EDID_QUIRK('A', 'P', 'I', 0x7602, BIT(EDID_QUIRK_PREFER_LARGE_60)),
 
@@ -3036,6 +3045,42 @@ EXPORT_SYMBOL(drm_edid_has_quirk);
  * Walk the mode list for connector, clearing the preferred status on existing
  * modes and setting it anew for the right mode ala quirks.
  */
+/*
+ * Add the preferred detailed mode at 60 Hz for a panel that accepts it but
+ * lists its native resolution only at other rates: the same timing, with
+ * the pixel clock scaled to 60 Hz.
+ */
+static int add_native_60hz_mode(struct drm_connector *connector)
+{
+	struct drm_display_mode *preferred, *mode;
+
+	if (list_empty(&connector->probed_modes))
+		return 0;
+
+	preferred = list_first_entry(&connector->probed_modes,
+				     struct drm_display_mode, head);
+	if (!(preferred->type & DRM_MODE_TYPE_PREFERRED))
+		return 0;
+
+	list_for_each_entry(mode, &connector->probed_modes, head) {
+		if (mode->hdisplay == preferred->hdisplay &&
+		    mode->vdisplay == preferred->vdisplay &&
+		    drm_mode_vrefresh(mode) == 60)
+			return 0;
+	}
+
+	mode = drm_mode_duplicate(connector->dev, preferred);
+	if (!mode)
+		return 0;
+
+	mode->clock = DIV_ROUND_CLOSEST(mode->htotal * mode->vtotal * 60, 1000);
+	mode->type = DRM_MODE_TYPE_DRIVER;
+	drm_mode_set_name(mode);
+	drm_mode_probed_add(connector, mode);
+
+	return 1;
+}
+
 static void edid_fixup_preferred(struct drm_connector *connector)
 {
 	struct drm_display_mode *t, *cur_mode, *preferred_mode;
@@ -7231,6 +7276,8 @@ static int _drm_edid_connector_add_modes(struct drm_connector *connector,
 	 * XXX order for additional mode types in extension blocks?
 	 */
 	num_modes += add_detailed_modes(connector, drm_edid);
+	if (drm_edid_has_internal_quirk(connector, EDID_QUIRK_NATIVE_60HZ))
+		num_modes += add_native_60hz_mode(connector);
 	num_modes += add_cvt_modes(connector, drm_edid);
 	num_modes += add_standard_modes(connector, drm_edid);
 	num_modes += add_established_modes(connector, drm_edid);

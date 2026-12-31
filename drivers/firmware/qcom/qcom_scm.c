@@ -2885,6 +2885,13 @@ static void qcom_scm_gunyah_wdt_init(struct qcom_scm *scm)
 	static const uuid_t gunyah_uuid = UUID_INIT(0xc1d58fcd, 0xa453, 0x5fdb,
 						    0x92, 0x65, 0xce, 0x36,
 						    0x67, 0x3d, 0x5f, 0x14);
+	/*
+	 * The Gunyah of SM8550, 19bd54bd-0b37-571b-946f-609b54539de6. It returns
+	 * the four words of the UUID in the byte order of the CPU.
+	 */
+	static const uuid_t legacy_uuid = UUID_INIT(0xbd54bd19, 0x1b57, 0x370b,
+						    0x9b, 0x60, 0x6f, 0x94,
+						    0xe6, 0x9d, 0x53, 0x54);
 	static const char * const of_wdt_compatible[] = {
 		"qcom,kpss-wdt",
 		"arm,sbsa-gwdt",
@@ -2892,7 +2899,8 @@ static void qcom_scm_gunyah_wdt_init(struct qcom_scm *scm)
 
 	/* Bail out if we are not running under Gunyah */
 	if (!IS_ENABLED(CONFIG_HAVE_ARM_SMCCC_DISCOVERY) ||
-	    !arm_smccc_hypervisor_has_uuid(&gunyah_uuid))
+	    (!arm_smccc_hypervisor_has_uuid(&gunyah_uuid) &&
+	     !arm_smccc_hypervisor_has_uuid(&legacy_uuid)))
 		return;
 
 	/*

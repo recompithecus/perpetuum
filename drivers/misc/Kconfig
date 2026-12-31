@@ -629,4 +629,14 @@ config FPC_QSEE
 	  world. Biometric commands and templates stay in the secure world;
 	  the user-facing interface is libfprint/fprintd.
 
+config FINGERPRINT_EGIS_EL721
+	tristate "EgisTec EL721 fingerprint sensor of the SM-X910"
+	depends on OF && GPIOLIB && REGULATOR
+	help
+	  Supply and reset of the optical sensor below the panel of the Galaxy
+	  Tab S9 Ultra, as /dev/esfp0. The sensor's data stays in the secure
+	  world. It loads by name only.
+
+source "drivers/misc/snvm/Kconfig"
+
 endmenu

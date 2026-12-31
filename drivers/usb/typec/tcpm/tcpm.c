@@ -296,6 +296,7 @@ enum frs_typec_current {
 
 #define GET_SINK_CAP_RETRY_MS	100
 #define SEND_DISCOVERY_VDM_RETRY_MS	100
+#define VDM_SEQUENCE_TIMEOUT_MS		500
 
 struct pd_mode_data {
 	int svid_index;		/* current SVID index		*/
@@ -3913,6 +3914,16 @@ static void tcpm_pd_ctrl_request(struct tcpm_port *port,
 		case SRC_READY:
 		case SNK_READY:
 			if (port->vdm_state > VDM_STATE_READY) {
+				if (port->ams == DISCOVER_IDENTITY) {
+					if (rx_sop_type == TCPC_TX_SOP) {
+						tcpm_update_vdm_discovery_state(port,
+								VDM_DISCOVERY_COMPLETE);
+					} else if (rx_sop_type == TCPC_TX_SOP_PRIME) {
+						tcpm_update_vdm_discovery_state(port,
+								VDM_DISCOVERY_CABLE_IDENT);
+						mod_vdm_discovery_delayed_work(port, 0);
+					}
+				}
 				port->vdm_state = VDM_STATE_DONE;
 				if (tcpm_vdm_ams(port))
 					tcpm_ams_finish(port);
@@ -4224,10 +4235,31 @@ static void tcpm_pd_rx_handler(struct kthread_work *work)
 		 */
 		if (!!(le16_to_cpu(msg->header) & PD_HEADER_DATA_ROLE) ==
 		    (port->data_role == TYPEC_HOST) && rx_sop_type == TCPC_TX_SOP) {
+			u16 header = le16_to_cpu(msg->header);
+			int ret;
+
+			/*
+			 * A charge-through dock can remain Source/UFP while
+			 * this sink reboots. Adopt DFP when the TCPC has
+			 * explicitly opted into that board-specific recovery.
+			 */
+			if (port->tcpc->adopt_retained_source_ufp &&
+			    port->pwr_role == TYPEC_SINK &&
+			    port->data_role == TYPEC_DEVICE &&
+			    (header & PD_HEADER_PWR_ROLE) &&
+			    !(header & PD_HEADER_DATA_ROLE)) {
+				tcpm_log(port,
+					 "Adopting DFP for retained Source/UFP partner");
+				ret = tcpm_set_roles(port, true, TYPEC_STATE_USB,
+						     TYPEC_SINK, TYPEC_HOST);
+				if (!ret)
+					goto process_message;
+			}
 			tcpm_log(port,
 				 "Data role mismatch, initiating error recovery");
 			tcpm_set_state(port, ERROR_RECOVERY, 0);
 		} else {
+process_message:
 			if (le16_to_cpu(msg->header) & PD_HEADER_EXT_HDR)
 				tcpm_pd_ext_msg_request(port, msg);
 			else if (cnt)
@@ -5233,7 +5265,9 @@ static void tcpm_src_detach(struct tcpm_port *port)
 
 static int tcpm_snk_attach(struct tcpm_port *port)
 {
+	enum typec_data_role data_role = tcpm_data_role_for_sink(port);
 	int ret;
+	bool retained_dfp;
 
 	if (port->attached)
 		return 0;
@@ -5245,8 +5279,18 @@ static int tcpm_snk_attach(struct tcpm_port *port)
 
 	tcpm_enable_auto_vbus_discharge(port, true);
 
+	retained_dfp = port->tcpc->adopt_retained_source_ufp &&
+		       data_role == TYPEC_DEVICE &&
+		       port->tcpc->consume_retained_sink_dfp &&
+		       port->tcpc->consume_retained_sink_dfp(port->tcpc);
+	if (retained_dfp) {
+		tcpm_log(port,
+			 "Restoring DFP for retained Source/UFP attachment");
+		data_role = TYPEC_HOST;
+	}
+
 	ret = tcpm_set_roles(port, true, TYPEC_STATE_USB,
-			     TYPEC_SINK, tcpm_data_role_for_sink(port));
+			     TYPEC_SINK, data_role);
 	if (ret < 0)
 		return ret;
 
@@ -5477,7 +5521,8 @@ static void run_state_machine(struct tcpm_port *port)
 		 *   Until then, ignore any state changes.
 		 */
 		tcpm_set_cc(port, TYPEC_CC_RD);
-		tcpm_set_state(port, SNK_TRY_WAIT, PD_T_DRP_TRY);
+		tcpm_set_state(port, SNK_TRY_WAIT,
+			       port->tcpc->try_snk_ms ?: PD_T_DRP_TRY);
 		break;
 	case SNK_TRY_WAIT:
 		if (tcpm_port_is_sink(port)) {
@@ -6149,7 +6194,9 @@ static void run_state_machine(struct tcpm_port *port)
 		if (port->pd_capable)
 			tcpm_set_charge(port, false);
 		tcpm_set_roles(port, port->self_powered, TYPEC_STATE_USB, TYPEC_SINK,
-			       tcpm_data_role_for_sink(port));
+			       port->tcpc->adopt_retained_source_ufp &&
+			       port->data_role == TYPEC_HOST ?
+			       TYPEC_HOST : tcpm_data_role_for_sink(port));
 		/*
 		 * VBUS may or may not toggle, depending on the adapter.
 		 * If it doesn't toggle, transition to SNK_HARD_RESET_SINK_ON
@@ -7637,6 +7684,30 @@ static int tcpm_try_role(struct typec_port *p, int role)
 	return ret;
 }
 
+/*
+ * Let a VDM sequence end before a power request goes out. A partner without
+ * VDMs answers Not_Supported, which does not say what it answers: the request
+ * would take it for its own answer, and the partner may drop the request.
+ * Called with swap_lock and lock held. lock is released while waiting, so the
+ * caller looks at the port after this.
+ */
+static int tcpm_wait_for_vdm(struct tcpm_port *port)
+{
+	unsigned long timeout = jiffies + msecs_to_jiffies(VDM_SEQUENCE_TIMEOUT_MS);
+
+	while (port->vdm_sm_running) {
+		if (time_after(jiffies, timeout)) {
+			tcpm_log(port, "VDM sequence does not end");
+			return -EAGAIN;
+		}
+		mutex_unlock(&port->lock);
+		usleep_range(1000, 2000);
+		mutex_lock(&port->lock);
+	}
+
+	return 0;
+}
+
 static int tcpm_aug_set_op_curr(struct tcpm_port *port, u16 req_op_curr_ma)
 {
 	unsigned int target_mw;
@@ -7644,6 +7715,10 @@ static int tcpm_aug_set_op_curr(struct tcpm_port *port, u16 req_op_curr_ma)
 
 	mutex_lock(&port->swap_lock);
 	mutex_lock(&port->lock);
+
+	ret = tcpm_wait_for_vdm(port);
+	if (ret)
+		goto port_unlock;
 
 	if (port->pps_data.active) {
 		req_op_curr_ma = req_op_curr_ma -
@@ -7711,6 +7786,10 @@ static int tcpm_aug_set_out_volt(struct tcpm_port *port, u16 req_out_volt_mv)
 	mutex_lock(&port->swap_lock);
 	mutex_lock(&port->lock);
 
+	ret = tcpm_wait_for_vdm(port);
+	if (ret)
+		goto port_unlock;
+
 	if (port->pps_data.active) {
 		req_out_volt_mv = req_out_volt_mv - (req_out_volt_mv %
 						     RDO_PROG_VOLT_MV_STEP);
@@ -7773,6 +7852,10 @@ static int tcpm_pps_activate(struct tcpm_port *port, bool activate)
 	mutex_lock(&port->swap_lock);
 	mutex_lock(&port->lock);
 
+	ret = tcpm_wait_for_vdm(port);
+	if (ret)
+		goto port_unlock;
+
 	if (!port->pps_data.supported) {
 		ret = -EOPNOTSUPP;
 		goto port_unlock;
@@ -7830,6 +7913,10 @@ static int tcpm_spr_avs_activate(struct tcpm_port *port, bool activate)
 
 	mutex_lock(&port->swap_lock);
 	mutex_lock(&port->lock);
+
+	ret = tcpm_wait_for_vdm(port);
+	if (ret)
+		goto port_unlock;
 
 	if (port->spr_avs_data.port_snk_status == SPR_AVS_NOT_SUPPORTED ||
 	    port->spr_avs_data.port_partner_src_status == SPR_AVS_NOT_SUPPORTED) {

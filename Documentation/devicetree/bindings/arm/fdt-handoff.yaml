@@ -59,6 +59,12 @@ properties:
       The /chosen/bootargs of the bootloader's tree have one of these as a
       word, separated by spaces or newlines.
 
+  stock-boots:
+    type: boolean
+    description:
+      The kernel also runs on the bootloader's tree. When the handoff fails, it
+      boots that tree instead of stopping.
+
   keep-initrd:
     type: boolean
     description:

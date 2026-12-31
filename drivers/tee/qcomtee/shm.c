@@ -5,9 +5,11 @@
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
-#include <linux/dma-map-ops.h>
 #include <linux/firmware/qcom/qcom_tzmem.h>
+#include <linux/list.h>
 #include <linux/mm.h>
+#include <linux/mutex.h>
+#include <linux/slab.h>
 
 #include "qcomtee.h"
 
@@ -98,7 +100,21 @@ void qcomtee_msg_buffers_free(struct qcomtee_object_invoke_ctx *oic)
 	tee_shm_free(oic->out_shm);
 }
 
-/* Dynamic shared memory pool based on tee_dyn_shm_alloc_helper(). */
+/*
+ * Keep ordinary QTEE messages on the proven page-backed path. Samsung's
+ * QSEECom compatibility layer gives dualfp two contiguous 0x2a4000-byte
+ * objects in addition to its large signed image. Back those objects with
+ * Qualcomm's TZMEM allocator: unlike a DMA address returned for the qcomtee
+ * platform device, qcom_tzmem_to_phys() is the physical address expected by
+ * the SHM bridge and by the secure-world memory-object callback.
+ *
+ * The EL721 ABI uses 32-bit physical addresses, matching stock's qseecom and
+ * qseecom-ta CMA pools, so every TZMEM allocation is requested from DMA32 and
+ * checked before it is exposed to TrustZone.
+ */
+#define QCOMTEE_SHM_POOL_MAX_SIZE	SZ_32M
+#define QCOMTEE_TZMEM_OBJECT_MIN_SIZE	SZ_2M
+#define QCOMTEE_BRIDGED_SHM_MAX_SIZE	SZ_4M
 
 static int qcomtee_shm_register(struct tee_context *ctx, struct tee_shm *shm,
 				struct page **pages, size_t num_pages,
@@ -113,124 +129,187 @@ static int qcomtee_shm_unregister(struct tee_context *ctx, struct tee_shm *shm)
 	return qcom_tzmem_shm_bridge_delete(shm->sec_world_id);
 }
 
-/* Large legacy trusted applications exceed the buddy allocator's maximum
- * order. QTEE still requires one physically contiguous, shared region.
- * Keep ordinary allocations on the existing path and obtain larger regions
- * from CMA, with the same SHM bridge registration and userspace mapping.
- */
-static bool qcomtee_shm_needs_cma(size_t size)
+struct qcomtee_shm_pool {
+	struct tee_shm_pool base;
+	struct qcom_tzmem_pool *tzmem;
+};
+
+static struct qcomtee_shm_pool *to_qcomtee_shm_pool(struct tee_shm_pool *pool)
 {
-	return size > (PAGE_SIZE << MAX_PAGE_ORDER);
+	return container_of(pool, struct qcomtee_shm_pool, base);
 }
 
-/* Ordinary sizes from ZONE_DMA32, for 32-bit legacy application addresses.
- * Freed by tee_dyn_shm_free_helper(), like the helper's own allocations.
+/*
+ * Samsung's BAUTH application does not only read the two non-secure buffers it
+ * is handed: for enrolment and identification it registers them with QTEE
+ * itself, and that registration only succeeds when the range matches one SHM
+ * bridge exactly.  A TZMEM sub-allocation lives inside a larger bridged area,
+ * so give every large object its own contiguous DMA32 allocation and its own
+ * bridge, the way the stock qseecom path does with a dma-buf.
  */
-static int qcomtee_shm_alloc_below_4g(struct tee_shm *shm, size_t size)
+struct qcomtee_bridged_shm {
+	struct list_head node;
+	void *vaddr;
+	size_t size;
+	u64 handle;
+};
+
+static LIST_HEAD(qcomtee_bridged_shms);
+static DEFINE_MUTEX(qcomtee_bridged_lock);
+
+static int qcomtee_bridged_alloc(struct tee_shm *shm, size_t size)
 {
-	size_t nr_pages = DIV_ROUND_UP(size, PAGE_SIZE);
-	struct page **pages;
-	size_t i;
+	struct qcomtee_bridged_shm *bridged;
+	phys_addr_t paddr;
+	void *vaddr;
 	int ret;
 
-	if (!nr_pages)
-		return -EINVAL;
-	shm->kaddr = alloc_pages_exact(nr_pages * PAGE_SIZE,
-				       GFP_KERNEL | GFP_DMA32 | __GFP_ZERO |
-				       __GFP_NOWARN);
-	if (!shm->kaddr)
+	bridged = kzalloc(sizeof(*bridged), GFP_KERNEL);
+	if (!bridged)
 		return -ENOMEM;
-	shm->paddr = virt_to_phys(shm->kaddr);
-	shm->size = nr_pages * PAGE_SIZE;
-	pages = kcalloc(nr_pages, sizeof(*pages), GFP_KERNEL);
-	if (!pages) {
-		ret = -ENOMEM;
-		goto free_pages;
+
+	vaddr = alloc_pages_exact(size, GFP_KERNEL | GFP_DMA32 | __GFP_ZERO);
+	if (!vaddr) {
+		kfree(bridged);
+		return -ENOMEM;
 	}
-	for (i = 0; i < nr_pages; i++)
-		pages[i] = virt_to_page((u8 *)shm->kaddr + i * PAGE_SIZE);
-	shm->pages = pages;
-	shm->num_pages = nr_pages;
-	ret = qcomtee_shm_register(shm->ctx, shm, pages, nr_pages,
-				   (unsigned long)shm->kaddr);
-	if (!ret)
-		return 0;
-	kfree(pages);
+
+	paddr = virt_to_phys(vaddr);
+	if (paddr > U32_MAX || size - 1 > U32_MAX - paddr) {
+		free_pages_exact(vaddr, size);
+		kfree(bridged);
+		return -EOVERFLOW;
+	}
+
+	ret = qcom_tzmem_shm_bridge_create(paddr, size, &bridged->handle);
+	if (ret) {
+		pr_debug("bridge creation failed: %d\n", ret);
+		free_pages_exact(vaddr, size);
+		kfree(bridged);
+		return ret;
+	}
+
+	pr_debug("bridged object: paddr %pa size %zu handle %llu\n",
+		&paddr, size, bridged->handle);
+	bridged->vaddr = vaddr;
+	bridged->size = size;
+	mutex_lock(&qcomtee_bridged_lock);
+	list_add(&bridged->node, &qcomtee_bridged_shms);
+	mutex_unlock(&qcomtee_bridged_lock);
+
+	shm->kaddr = vaddr;
+	shm->paddr = paddr;
+	shm->size = size;
 	shm->pages = NULL;
- free_pages:
-	free_pages_exact(shm->kaddr, nr_pages * PAGE_SIZE);
-	shm->kaddr = NULL;
-	return ret;
+	shm->num_pages = 0;
+
+	return 0;
+}
+
+static bool qcomtee_bridged_free(struct tee_shm *shm)
+{
+	struct qcomtee_bridged_shm *bridged;
+
+	mutex_lock(&qcomtee_bridged_lock);
+	list_for_each_entry(bridged, &qcomtee_bridged_shms, node) {
+		if (bridged->vaddr != shm->kaddr)
+			continue;
+		list_del(&bridged->node);
+		mutex_unlock(&qcomtee_bridged_lock);
+
+		if (qcom_tzmem_shm_bridge_delete(bridged->handle)) {
+			pr_err("keeping pages for shm paddr %pa size %zu after SHM bridge delete failure\n",
+			       &shm->paddr, bridged->size);
+		} else {
+			memzero_explicit(bridged->vaddr, bridged->size);
+			free_pages_exact(bridged->vaddr, bridged->size);
+		}
+		kfree(bridged);
+
+		shm->kaddr = NULL;
+		shm->paddr = 0;
+		shm->size = 0;
+
+		return true;
+	}
+	mutex_unlock(&qcomtee_bridged_lock);
+
+	return false;
 }
 
 static int pool_op_alloc(struct tee_shm_pool *pool, struct tee_shm *shm,
 			 size_t size, size_t align)
 {
-	struct page *page;
-	size_t count, i;
-	int ret;
+	struct qcomtee_shm_pool *qpool = to_qcomtee_shm_pool(pool);
+	phys_addr_t paddr;
+	void *vaddr;
 
-	if (IS_ENABLED(CONFIG_QCOMTEE_SHM_BELOW_4G) &&
-	    !qcomtee_shm_needs_cma(size) &&
-	    !qcomtee_shm_alloc_below_4g(shm, size))
-		return 0;
-	if (!qcomtee_shm_needs_cma(size))
+	if (size < QCOMTEE_TZMEM_OBJECT_MIN_SIZE)
 		return tee_dyn_shm_alloc_helper(shm, size, align,
-					      qcomtee_shm_register);
-	if (size > SIZE_MAX - PAGE_SIZE + 1)
-		return -EINVAL;
-	count = DIV_ROUND_UP(size, PAGE_SIZE);
-	shm->pages = kcalloc(count, sizeof(*shm->pages), GFP_KERNEL);
-	if (!shm->pages)
-		return -ENOMEM;
-	page = dma_alloc_from_contiguous(NULL, count, 0, false);
-	if (!page) {
-		ret = -ENOMEM;
-		goto free_array;
-	}
-	shm->kaddr = page_address(page);
-	shm->paddr = page_to_phys(page);
-	shm->size = count * PAGE_SIZE;
-	shm->num_pages = count;
-	memset(shm->kaddr, 0, shm->size);
-	for (i = 0; i < count; i++)
-		shm->pages[i] = page + i;
-	ret = qcomtee_shm_register(shm->ctx, shm, shm->pages, count,
-				   (unsigned long)shm->kaddr);
-	if (!ret)
+						qcomtee_shm_register);
+
+	size = PAGE_ALIGN(size);
+	/* A page-backed object is enough to be read, but the BAUTH application
+	 * registers its two buffers with QTEE itself, which needs one whole
+	 * contiguous bridge.  Objects in that size range get one of their own;
+	 * the signed TA image is far larger and stays on the TZMEM pool. */
+	if (size <= QCOMTEE_BRIDGED_SHM_MAX_SIZE &&
+	    !qcomtee_bridged_alloc(shm, size))
 		return 0;
-	dma_release_from_contiguous(NULL, page, count);
-	shm->kaddr = NULL;
- free_array:
-	kfree(shm->pages);
+
+	vaddr = qcom_tzmem_alloc(qpool->tzmem, size,
+				  GFP_KERNEL | GFP_DMA32);
+	if (!vaddr)
+		return -ENOMEM;
+
+	paddr = qcom_tzmem_to_phys(vaddr);
+	if (!paddr || paddr > U32_MAX || size - 1 > U32_MAX - paddr) {
+		qcom_tzmem_free(vaddr);
+		return -EOVERFLOW;
+	}
+
+	memzero_explicit(vaddr, size);
+	shm->kaddr = vaddr;
+	shm->paddr = paddr;
+	shm->size = size;
 	shm->pages = NULL;
-	return ret;
+	shm->num_pages = 0;
+
+	return 0;
 }
 
 static void pool_op_free(struct tee_shm_pool *pool, struct tee_shm *shm)
 {
-	if (qcomtee_shm_unregister(shm->ctx, shm)) {
-		pr_err("keeping pages for shm paddr %pa size %zu after SHM bridge delete failure\n",
-		       &shm->paddr, shm->size);
-		kfree(shm->pages);
-		shm->pages = NULL;
-		shm->kaddr = NULL;
-		return;
-	}
-	if (!qcomtee_shm_needs_cma(shm->size)) {
+	if (shm->pages) {
+		/* As before this change: keep what the secure world still has. */
+		if (qcomtee_shm_unregister(shm->ctx, shm)) {
+			pr_err("keeping pages for shm paddr %pa size %zu after SHM bridge delete failure\n",
+			       &shm->paddr, shm->size);
+			kfree(shm->pages);
+			shm->pages = NULL;
+			shm->kaddr = NULL;
+			return;
+		}
 		tee_dyn_shm_free_helper(shm, NULL);
 		return;
 	}
+
+	if (qcomtee_bridged_free(shm))
+		return;
+
 	memzero_explicit(shm->kaddr, shm->size);
-	dma_release_from_contiguous(NULL, shm->pages[0], shm->num_pages);
-	kfree(shm->pages);
-	shm->pages = NULL;
+	qcom_tzmem_free(shm->kaddr);
 	shm->kaddr = NULL;
+	shm->paddr = 0;
+	shm->size = 0;
 }
 
 static void pool_op_destroy_pool(struct tee_shm_pool *pool)
 {
-	kfree(pool);
+	struct qcomtee_shm_pool *qpool = to_qcomtee_shm_pool(pool);
+
+	qcom_tzmem_pool_free(qpool->tzmem);
+	kfree(qpool);
 }
 
 static const struct tee_shm_pool_ops pool_ops = {
@@ -241,13 +320,25 @@ static const struct tee_shm_pool_ops pool_ops = {
 
 struct tee_shm_pool *qcomtee_shm_pool_alloc(void)
 {
-	struct tee_shm_pool *pool;
+	const struct qcom_tzmem_pool_config config = {
+		.policy = QCOM_TZMEM_POLICY_ON_DEMAND,
+		.max_size = QCOMTEE_SHM_POOL_MAX_SIZE,
+	};
+	struct qcomtee_shm_pool *pool;
 
 	pool = kzalloc_obj(*pool);
 	if (!pool)
 		return ERR_PTR(-ENOMEM);
 
-	pool->ops = &pool_ops;
+	pool->tzmem = qcom_tzmem_pool_new(&config);
+	if (IS_ERR(pool->tzmem)) {
+		struct qcom_tzmem_pool *tzmem = pool->tzmem;
 
-	return pool;
+		kfree(pool);
+		return ERR_CAST(tzmem);
+	}
+
+	pool->base.ops = &pool_ops;
+
+	return &pool->base;
 }
