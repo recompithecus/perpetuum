@@ -134,6 +134,20 @@ enum tcpm_transmit_type {
 struct tcpc_dev {
 	struct fwnode_handle *fwnode;
 
+	/*
+	 * The partner may retain Source/UFP across a host reboot. Allow TCPM
+	 * to recover as Sink/DFP when that retained role is observed in the
+	 * first SOP reply.
+	 */
+	bool adopt_retained_source_ufp;
+
+	/*
+	 * Return true once when the controller retained a Sink/DFP role over a
+	 * reboot.  This lets an opt-in TCPM port restore the matching data role
+	 * before a still-powered Source/UFP dock sends any PD message.
+	 */
+	bool (*consume_retained_sink_dfp)(struct tcpc_dev *dev);
+
 	int (*init)(struct tcpc_dev *dev);
 	int (*get_vbus)(struct tcpc_dev *dev);
 	int (*get_current_limit)(struct tcpc_dev *dev);

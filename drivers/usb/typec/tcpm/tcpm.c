@@ -4235,10 +4235,31 @@ static void tcpm_pd_rx_handler(struct kthread_work *work)
 		 */
 		if (!!(le16_to_cpu(msg->header) & PD_HEADER_DATA_ROLE) ==
 		    (port->data_role == TYPEC_HOST) && rx_sop_type == TCPC_TX_SOP) {
+			u16 header = le16_to_cpu(msg->header);
+			int ret;
+
+			/*
+			 * A charge-through dock can remain Source/UFP while
+			 * this sink reboots. Adopt DFP when the TCPC has
+			 * explicitly opted into that board-specific recovery.
+			 */
+			if (port->tcpc->adopt_retained_source_ufp &&
+			    port->pwr_role == TYPEC_SINK &&
+			    port->data_role == TYPEC_DEVICE &&
+			    (header & PD_HEADER_PWR_ROLE) &&
+			    !(header & PD_HEADER_DATA_ROLE)) {
+				tcpm_log(port,
+					 "Adopting DFP for retained Source/UFP partner");
+				ret = tcpm_set_roles(port, true, TYPEC_STATE_USB,
+						     TYPEC_SINK, TYPEC_HOST);
+				if (!ret)
+					goto process_message;
+			}
 			tcpm_log(port,
 				 "Data role mismatch, initiating error recovery");
 			tcpm_set_state(port, ERROR_RECOVERY, 0);
 		} else {
+process_message:
 			if (le16_to_cpu(msg->header) & PD_HEADER_EXT_HDR)
 				tcpm_pd_ext_msg_request(port, msg);
 			else if (cnt)
@@ -5244,7 +5265,9 @@ static void tcpm_src_detach(struct tcpm_port *port)
 
 static int tcpm_snk_attach(struct tcpm_port *port)
 {
+	enum typec_data_role data_role = tcpm_data_role_for_sink(port);
 	int ret;
+	bool retained_dfp;
 
 	if (port->attached)
 		return 0;
@@ -5256,8 +5279,18 @@ static int tcpm_snk_attach(struct tcpm_port *port)
 
 	tcpm_enable_auto_vbus_discharge(port, true);
 
+	retained_dfp = port->tcpc->adopt_retained_source_ufp &&
+		       data_role == TYPEC_DEVICE &&
+		       port->tcpc->consume_retained_sink_dfp &&
+		       port->tcpc->consume_retained_sink_dfp(port->tcpc);
+	if (retained_dfp) {
+		tcpm_log(port,
+			 "Restoring DFP for retained Source/UFP attachment");
+		data_role = TYPEC_HOST;
+	}
+
 	ret = tcpm_set_roles(port, true, TYPEC_STATE_USB,
-			     TYPEC_SINK, tcpm_data_role_for_sink(port));
+			     TYPEC_SINK, data_role);
 	if (ret < 0)
 		return ret;
 
@@ -6160,7 +6193,9 @@ static void run_state_machine(struct tcpm_port *port)
 		if (port->pd_capable)
 			tcpm_set_charge(port, false);
 		tcpm_set_roles(port, port->self_powered, TYPEC_STATE_USB, TYPEC_SINK,
-			       tcpm_data_role_for_sink(port));
+			       port->tcpc->adopt_retained_source_ufp &&
+			       port->data_role == TYPEC_HOST ?
+			       TYPEC_HOST : tcpm_data_role_for_sink(port));
 		/*
 		 * VBUS may or may not toggle, depending on the adapter.
 		 * If it doesn't toggle, transition to SNK_HARD_RESET_SINK_ON
