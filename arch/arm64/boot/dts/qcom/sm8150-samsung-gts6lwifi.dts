@@ -1081,6 +1081,14 @@
 		qcom,tdm-invert-sync = <0>;
 		qcom,tdm-data-delay = <1>;
 		qcom,tdm-data-align = <0>;
+		/*
+		 * Samsung's overlay sets tdm-clk-attribute to 1, COUPLE_NO: the
+		 * bit clock is not inverted. The amps sample on the inverted
+		 * edge (IB_NF), in Samsung's driver and in ours. With the
+		 * driver's default, an inverted clock as well, they sample
+		 * while the data changes.
+		 */
+		qcom,tdm-clk-no-invert;
 	};
 };
 /* mpss ENABLED for wifi: WCN3990 wlan fw runs on the modem Q6 */
