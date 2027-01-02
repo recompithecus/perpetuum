@@ -16,7 +16,11 @@ allOf:
 
 properties:
   compatible:
-    const: sprd,sp9860-wdt
+    oneOf:
+      - const: sprd,sp9860-wdt
+      - items:
+          - const: sprd,roc1-wdt
+          - const: sprd,sp9860-wdt
 
   reg:
     maxItems: 1

@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/display/sprd/sprd,roc1-dpu.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Unisoc UD710 display controller
+
+maintainers:
+  - Simon W. Jackson <simon@simonwjackson.io>
+
+properties:
+  compatible:
+    const: sprd,roc1-r3p0-dpu
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  clocks:
+    maxItems: 5
+
+  clock-names:
+    items:
+      - const: enable
+      - const: core
+      - const: dpi
+      - const: core-parent
+      - const: dpi-parent
+
+  sprd,ap-ahb:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: The syscon with the reset of the controller.
+
+  port:
+    $ref: /schemas/graph.yaml#/properties/port
+    description: The output to the DSI host.
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - clocks
+  - clock-names
+  - sprd,ap-ahb
+  - port
+
+additionalProperties: false

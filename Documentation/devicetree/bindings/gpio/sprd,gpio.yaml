@@ -23,6 +23,7 @@ properties:
       - const: sprd,sc9860-gpio
       - items:
           - enum:
+              - sprd,roc1-gpio
               - sprd,ums512-gpio
           - const: sprd,sc9860-gpio
 
@@ -42,6 +43,13 @@ properties:
   interrupts:
     maxItems: 1
     description: The interrupt shared by all GPIO lines for this controller.
+
+patternProperties:
+  "-hog(-[0-9]+)?$":
+    type: object
+
+    required:
+      - gpio-hog
 
 required:
   - compatible

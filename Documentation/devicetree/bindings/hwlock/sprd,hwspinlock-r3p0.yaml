@@ -13,7 +13,11 @@ maintainers:
 
 properties:
   compatible:
-    const: sprd,hwspinlock-r3p0
+    oneOf:
+      - const: sprd,hwspinlock-r3p0
+      - items:
+          - const: sprd,roc1-hwspinlock
+          - const: sprd,hwspinlock-r3p0
 
   reg:
     maxItems: 1

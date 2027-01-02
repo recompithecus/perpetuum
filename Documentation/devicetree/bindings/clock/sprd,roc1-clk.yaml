@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/clock/sprd,roc1-clk.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Unisoc UD710 clock controllers
+
+maintainers:
+  - Simon W. Jackson <simon@simonwjackson.io>
+
+description:
+  The clock controllers of the Unisoc UD710, which its vendor calls roc1.
+  The clocks are listed in include/dt-bindings/clock/sprd,roc1-clk.h.
+
+properties:
+  compatible:
+    enum:
+      - sprd,roc1-apahb-gate
+      - sprd,roc1-ap-clk
+      - sprd,roc1-ipa-gate
+      - sprd,roc1-ipa-clk
+      - sprd,roc1-aonapb-clk
+      - sprd,roc1-pmu-gate
+      - sprd,roc1-g0-pll
+      - sprd,roc1-g4-pll
+      - sprd,roc1-g5-pll
+      - sprd,roc1-g9-pll
+      - sprd,roc1-g12-pll
+      - sprd,roc1-g17-pll
+      - sprd,roc1-audcpapb-gate
+      - sprd,roc1-audcpahb-gate
+      - sprd,roc1-gpu-clk
+      - sprd,roc1-mm-clk
+      - sprd,roc1-mm-gate-clk
+      - sprd,roc1-ai-gate-clk
+      - sprd,roc1-ai-clk
+      - sprd,roc1-aon-gate
+      - sprd,roc1-apapb-gate
+
+  reg:
+    maxItems: 1
+
+  "#clock-cells":
+    const: 1
+
+  clocks:
+    minItems: 1
+    maxItems: 3
+    description:
+      The parent clock. sprd,roc1-gpu-clk names one clock of each of its
+      parent controllers.
+
+  sprd,syscon:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: The syscon with the registers, for a controller without reg.
+
+  syscons:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    description: The registers that switch the power domain of the GPU clocks.
+    items:
+      items:
+        - description: phandle of the syscon
+        - description: offset of the register
+        - description: mask of the bits
+
+  syscon-names:
+    items:
+      - const: enable
+      - const: power
+
+required:
+  - compatible
+  - "#clock-cells"
+  - clocks
+
+oneOf:
+  - required: [ reg ]
+  - required: [ "sprd,syscon" ]
+
+additionalProperties: false
+
+examples:
+  - |
+    clock-controller@20200000 {
+      compatible = "sprd,roc1-ap-clk";
+      reg = <0x20200000 0x1000>;
+      clocks = <&ext_26m>;
+      #clock-cells = <1>;
+    };
+...

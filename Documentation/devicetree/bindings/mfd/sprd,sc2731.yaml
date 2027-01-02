@@ -47,7 +47,7 @@ properties:
     const: 1
 
   '#interrupt-cells':
-    const: 1
+    enum: [1, 2]
 
   '#size-cells':
     const: 0
@@ -90,6 +90,10 @@ patternProperties:
   "^vibrator@[0-9a-f]+$":
     type: object
     $ref: /schemas/input/sprd,sc27xx-vibrator.yaml#
+
+  "^watchdog@[0-9a-f]+$":
+    type: object
+    $ref: /schemas/watchdog/sprd,sc2730-wdt.yaml#
 
 required:
   - compatible

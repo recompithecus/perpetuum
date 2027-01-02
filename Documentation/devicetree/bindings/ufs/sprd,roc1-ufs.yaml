@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/ufs/sprd,roc1-ufs.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Unisoc UD710 UFS host controller
+
+maintainers:
+  - Simon W. Jackson <simon@simonwjackson.io>
+
+allOf:
+  - $ref: ufs-common.yaml
+
+properties:
+  compatible:
+    const: sprd,roc1-ufs
+
+  reg:
+    maxItems: 6
+
+  reg-names:
+    items:
+      - const: ufshci_reg
+      - const: ufsutp_reg
+      - const: unipro_reg
+      - const: ufs_ao_reg
+      - const: mphy_reg
+      - const: analog_reg
+
+  clocks:
+    maxItems: 6
+
+  clock-names:
+    items:
+      - const: ufs_ao_eb
+      - const: ufs_ao_en
+      - const: ufs_ahb_enable
+      - const: ufs_hci_eb
+      - const: ufs_unipro_eb
+      - const: ufs_utp_eb
+
+  sprd,ap-apb-ufs-rst:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    description: The resets of the controller.
+    items:
+      - items:
+          - description: phandle of the syscon
+          - description: offset of the register
+          - description: mask of the bits
+
+  sprd,anlg-mphy-ufs-rst:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    description: The reset of the M-PHY registers.
+    items:
+      - items:
+          - description: phandle of the syscon
+          - description: offset of the register
+          - description: mask of the bits
+
+  sprd,aon-apb-ufs-rst:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    description: The reset of the always-on part.
+    items:
+      - items:
+          - description: phandle of the syscon
+          - description: offset of the register
+          - description: mask of the bits
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - clocks
+  - clock-names
+  - sprd,ap-apb-ufs-rst
+  - sprd,anlg-mphy-ufs-rst
+  - sprd,aon-apb-ufs-rst
+
+unevaluatedProperties: false

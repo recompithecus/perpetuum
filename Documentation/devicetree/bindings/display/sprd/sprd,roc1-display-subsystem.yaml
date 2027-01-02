@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/display/sprd/sprd,roc1-display-subsystem.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Unisoc UD710 display subsystem
+
+maintainers:
+  - Simon W. Jackson <simon@simonwjackson.io>
+
+description: The DRM device that joins the display controller and its DSI host.
+
+properties:
+  compatible:
+    const: sprd,roc1-display-subsystem
+
+  ports:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    items:
+      maxItems: 1
+    description: The port of the display controller.
+
+  memory-region:
+    maxItems: 1
+    description:
+      The memory for the buffers. The display controller takes its buffers
+      from here only.
+
+required:
+  - compatible
+  - ports
+  - memory-region
+
+additionalProperties: false

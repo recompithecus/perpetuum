@@ -16,7 +16,11 @@ allOf:
 
 properties:
   compatible:
-    const: sprd,sc9860-i2c
+    oneOf:
+      - const: sprd,sc9860-i2c
+      - items:
+          - const: sprd,roc1-i2c
+          - const: sprd,sc9860-i2c
 
   reg:
     maxItems: 1

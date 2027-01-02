@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/pci/sprd,roc1-pcie2.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Unisoc UD710 PCIe2 host
+
+maintainers:
+  - Simon W. Jackson <simon@simonwjackson.io>
+
+description:
+  The PCIe2 host of the UD710 with the Marlin3 Wi-Fi and Bluetooth chip, which
+  is soldered to it and has to be powered in step with the link.
+
+allOf:
+  - $ref: /schemas/pci/pci-host-bridge.yaml#
+
+properties:
+  compatible:
+    const: sprd,roc1-pcie2
+
+  reg:
+    maxItems: 3
+
+  reg-names:
+    items:
+      - const: dbi
+      - const: atu
+      - const: config
+
+  interrupts:
+    maxItems: 1
+
+  interrupt-names:
+    const: msi
+
+  num-lanes:
+    const: 1
+
+  clocks:
+    maxItems: 4
+
+  clock-names:
+    items:
+      - const: clk_32k
+      - const: source
+      - const: enable
+      - const: core
+
+  sprd,pmu:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: The syscon with the power domain and the PLL.
+
+  sprd,phy:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: The syscon with the PHY of the host.
+
+  sprd,pcie-phy:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: The syscon with the analog part of the PHY.
+
+  sprd,ipa:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: The syscon of the domain that the host shares with USB.
+
+  analog-supply: true
+  dcxo18-supply: true
+  avdd33-supply: true
+
+  enable-gpios:
+    maxItems: 1
+    description: The enable line of the radio.
+
+  reset-gpios:
+    maxItems: 1
+    description: The reset line of the radio.
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - interrupt-names
+  - clocks
+  - clock-names
+  - sprd,pmu
+  - sprd,phy
+  - sprd,ipa
+  - analog-supply
+  - dcxo18-supply
+  - avdd33-supply
+  - enable-gpios
+  - reset-gpios
+
+unevaluatedProperties: false

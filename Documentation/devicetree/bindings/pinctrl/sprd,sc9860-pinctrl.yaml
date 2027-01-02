@@ -70,7 +70,9 @@ description: >
 
 properties:
   compatible:
-    const: sprd,sc9860-pinctrl
+    enum:
+      - sprd,roc1-pinctrl
+      - sprd,sc9860-pinctrl
 
   reg:
     maxItems: 1

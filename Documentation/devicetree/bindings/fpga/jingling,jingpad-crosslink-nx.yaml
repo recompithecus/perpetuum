@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/fpga/jingling,jingpad-crosslink-nx.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Lattice CrossLink-NX of the JingLing JingPad A1
+
+maintainers:
+  - Simon W. Jackson <simon@simonwjackson.io>
+
+description:
+  The FPGA between the DSI host and the panel. It has no configuration of
+  its own at power-on.
+
+allOf:
+  - $ref: /schemas/spi/spi-peripheral-props.yaml#
+
+properties:
+  compatible:
+    const: jingling,jingpad-crosslink-nx
+
+  reg:
+    maxItems: 1
+
+  program-gpios:
+    maxItems: 1
+
+  "#reset-cells":
+    const: 1
+
+required:
+  - compatible
+  - reg
+  - program-gpios
+  - "#reset-cells"
+
+unevaluatedProperties: false
