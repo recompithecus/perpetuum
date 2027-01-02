@@ -1,0 +1,5 @@
+# Findings of dt-validate that this device accepts for now; devices/check
+# fails on any other. Written by devices/check --record-dt-schema.
+chosen: 'fdt-handoff' does not match any of the regexes: '^framebuffer', '^pinctrl-[0-9]+$'
+jingpad-dtbo-sink: jingling,dtbo-targets: b'\x00\x00\x00?\x00\x00\x00@\x00\x00\x00A\x00\x00\x00B\x00\x00\x00C\x00\x00\x00D' is not of type 'object', 'integer', 'array', 'boolean', 'null'
+touchscreen@10 (elan,ekth6915): 'vcc33-supply' is a required property
