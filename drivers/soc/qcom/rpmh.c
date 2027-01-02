@@ -41,7 +41,7 @@
 #define ctrlr_to_drv(ctrlr) container_of(ctrlr, struct rsc_drv, client)
 
 /**
- * struct cache_req: the request object for caching
+ * struct cache_req - the request object for caching
  *
  * @addr: the address of the resource
  * @sleep_val: the sleep vote
@@ -56,15 +56,17 @@ struct cache_req {
 };
 
 /**
- * struct batch_cache_req - An entry in our batch catch
+ * struct batch_cache_req - An entry in our batch cache
  *
  * @list: linked list obj
+ * @refs: caller and pending completion references
  * @count: number of messages
  * @rpm_msgs: the messages
  */
 
 struct batch_cache_req {
 	struct list_head list;
+	refcount_t refs;
 	int count;
 	struct rpmh_request rpm_msgs[];
 };
@@ -76,12 +78,21 @@ static struct rpmh_ctrlr *get_rpmh_ctrlr(const struct device *dev)
 	return &drv->client;
 }
 
+/**
+ * rpmh_tx_done() - Signal the completion of a RPMH transfer.
+ * @msg: The request that was previously sent.
+ *
+ * Called by the RSC driver when an active-only transfer is complete.
+ * Signals any blocking waiter and frees the message if it was dynamically
+ * allocated.
+ */
 void rpmh_tx_done(const struct tcs_request *msg)
 {
 	struct rpmh_request *rpm_msg = container_of(msg, struct rpmh_request,
 						    msg);
 	struct completion *compl = rpm_msg->completion;
 	bool free = rpm_msg->needs_free;
+	struct batch_cache_req *batch = rpm_msg->batch;
 
 	if (!compl)
 		goto exit;
@@ -90,8 +101,12 @@ void rpmh_tx_done(const struct tcs_request *msg)
 	complete(compl);
 
 exit:
-	if (free)
+	if (batch) {
+		if (refcount_dec_and_test(&batch->refs))
+			kfree(batch);
+	} else if (free && refcount_dec_and_test(&rpm_msg->refs)) {
 		kfree(rpm_msg);
+	}
 }
 
 static struct cache_req *__find_req(struct rpmh_ctrlr *ctrlr, u32 addr)
@@ -157,7 +172,7 @@ unlock:
 }
 
 /**
- * __rpmh_write: Cache and send the RPMH request
+ * __rpmh_write() - Cache and send the RPMH request.
  *
  * @dev: The device making the request
  * @state: Active/Sleep request type
@@ -166,6 +181,8 @@ unlock:
  * Cache the RPMH request and send if the state is ACTIVE_ONLY.
  * SLEEP/WAKE_ONLY requests are not sent to the controller at
  * this time. Use rpmh_flush() to send them to the controller.
+ *
+ * Return: 0 on success, negative error code on failure.
  */
 static int __rpmh_write(const struct device *dev, enum rpmh_state state,
 			struct rpmh_request *rpm_msg)
@@ -213,6 +230,47 @@ static int __fill_rpmh_msg(struct rpmh_request *req, enum rpmh_state state,
 	return 0;
 }
 
+static int rpmh_write_sync(const struct device *dev, enum rpmh_state state,
+			   const struct tcs_cmd *cmd, u32 n, bool is_read,
+			   u32 *value)
+{
+	struct rpmh_request *req;
+	int ret;
+
+	req = kzalloc_obj(*req, GFP_ATOMIC);
+	if (!req)
+		return -ENOMEM;
+
+	ret = __fill_rpmh_msg(req, state, cmd, n, is_read);
+	if (ret) {
+		kfree(req);
+		return ret;
+	}
+
+	req->dev = dev;
+	req->needs_free = true;
+	req->msg.wait_for_compl = true;
+	init_completion(&req->done);
+	req->completion = &req->done;
+	/* One reference for the caller, one for the eventual acknowledgment. */
+	refcount_set(&req->refs, 2);
+
+	ret = __rpmh_write(dev, state, req);
+	if (ret) {
+		/* An unsuccessful send has no completion callback. */
+		refcount_dec(&req->refs);
+	} else if (!wait_for_completion_timeout(&req->done, RPMH_TIMEOUT_MS)) {
+		rpmh_rsc_log_busy(ctrlr_to_drv(get_rpmh_ctrlr(dev)));
+		ret = -ETIMEDOUT;
+	} else if (value) {
+		*value = req->cmd[0].data;
+	}
+
+	if (refcount_dec_and_test(&req->refs))
+		kfree(req);
+	return ret;
+}
+
 /**
  * rpmh_read: Read a resource value
  *
@@ -228,27 +286,16 @@ static int __fill_rpmh_msg(struct rpmh_request *req, enum rpmh_state state,
  */
 int rpmh_read(const struct device *dev, struct tcs_cmd *cmd)
 {
-	DECLARE_COMPLETION_ONSTACK(compl);
-	DEFINE_RPMH_MSG_ONSTACK(dev, RPMH_ACTIVE_ONLY_STATE, &compl, rpm_msg);
-	int ret;
+	if (!cmd)
+		return -EINVAL;
 
-	ret = __fill_rpmh_msg(&rpm_msg, RPMH_ACTIVE_ONLY_STATE, cmd, 1, true);
-	if (ret)
-		return ret;
-
-	ret = __rpmh_write(dev, RPMH_ACTIVE_ONLY_STATE, &rpm_msg);
-	if (ret)
-		return ret;
-
-	ret = wait_for_completion_timeout(&compl, RPMH_TIMEOUT_MS);
-	cmd[0].data = rpm_msg.cmd[0].data;
-
-	return (ret > 0) ? 0 : -ETIMEDOUT;
+	return rpmh_write_sync(dev, RPMH_ACTIVE_ONLY_STATE, cmd, 1, true,
+			       &cmd[0].data);
 }
 EXPORT_SYMBOL_GPL(rpmh_read);
 
 /**
- * rpmh_write_async: Write a set of RPMH commands
+ * rpmh_write_async() - Write a set of RPMH commands.
  *
  * @dev: The device making the request
  * @state: Active/sleep set
@@ -257,6 +304,8 @@ EXPORT_SYMBOL_GPL(rpmh_read);
  *
  * Write a set of RPMH commands, the order of commands is maintained
  * and will be sent as a single shot.
+ *
+ * Return: 0 on success, negative error code on failure.
  */
 int rpmh_write_async(const struct device *dev, enum rpmh_state state,
 		     const struct tcs_cmd *cmd, u32 n)
@@ -268,6 +317,7 @@ int rpmh_write_async(const struct device *dev, enum rpmh_state state,
 	if (!rpm_msg)
 		return -ENOMEM;
 	rpm_msg->needs_free = true;
+	refcount_set(&rpm_msg->refs, 1);
 
 	ret = __fill_rpmh_msg(rpm_msg, state, cmd, n, false);
 	if (ret) {
@@ -275,12 +325,15 @@ int rpmh_write_async(const struct device *dev, enum rpmh_state state,
 		return ret;
 	}
 
-	return __rpmh_write(dev, state, rpm_msg);
+	ret = __rpmh_write(dev, state, rpm_msg);
+	if (ret)
+		kfree(rpm_msg);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(rpmh_write_async);
 
 /**
- * rpmh_write: Write a set of RPMH commands and block until response
+ * rpmh_write() - Write a set of RPMH commands and block until response
  *
  * @dev: The device making the request
  * @state: Active/sleep set
@@ -288,25 +341,17 @@ EXPORT_SYMBOL_GPL(rpmh_write_async);
  * @n: The number of elements in @cmd
  *
  * May sleep. Do not call from atomic contexts.
+ *
+ * Return: 0 on success, negative error code on failure.
  */
 int rpmh_write(const struct device *dev, enum rpmh_state state,
 	       const struct tcs_cmd *cmd, u32 n)
 {
-	DECLARE_COMPLETION_ONSTACK(compl);
-	DEFINE_RPMH_MSG_ONSTACK(dev, state, &compl, rpm_msg);
 	int ret;
 
-	ret = __fill_rpmh_msg(&rpm_msg, state, cmd, n, false);
-	if (ret)
-		return ret;
-
-	ret = __rpmh_write(dev, state, &rpm_msg);
-	if (ret)
-		return ret;
-
-	ret = wait_for_completion_timeout(&compl, RPMH_TIMEOUT_MS);
-	WARN_ON(!ret);
-	return (ret > 0) ? 0 : -ETIMEDOUT;
+	ret = rpmh_write_sync(dev, state, cmd, n, false, NULL);
+	WARN_ON(ret == -ETIMEDOUT);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(rpmh_write);
 
@@ -334,7 +379,7 @@ static int flush_batch(struct rpmh_ctrlr *ctrlr)
 			ret = rpmh_rsc_write_ctrl_data(ctrlr_to_drv(ctrlr),
 						       &rpm_msg->msg);
 			if (ret)
-				break;
+				return ret;
 		}
 	}
 
@@ -342,7 +387,7 @@ static int flush_batch(struct rpmh_ctrlr *ctrlr)
 }
 
 /**
- * rpmh_write_batch: Write multiple sets of RPMH commands and wait for the
+ * rpmh_write_batch() - Write multiple sets of RPMH commands and wait for the
  * batch to finish.
  *
  * @dev: the device making the request
@@ -350,13 +395,15 @@ static int flush_batch(struct rpmh_ctrlr *ctrlr)
  * @cmd: The payload data
  * @n: The array of count of elements in each batch, 0 terminated.
  *
- * Write a request to the RSC controller without caching. If the request
- * state is ACTIVE, then the requests are treated as completion request
- * and sent to the controller immediately. The function waits until all the
- * commands are complete. If the request was to SLEEP or WAKE_ONLY, then the
- * request is sent as fire-n-forget and no ack is expected.
+ * If the request state is ACTIVE_ONLY, the requests are sent to the
+ * controller immediately and the function waits until all commands are
+ * complete. If the state is SLEEP or WAKE_ONLY, the requests are cached
+ * and the function returns immediately; they are sent to the controller
+ * later by rpmh_flush().
  *
  * May sleep. Do not call from atomic contexts for ACTIVE_ONLY requests.
+ *
+ * Return: 0 on success, negative error code on failure.
  */
 int rpmh_write_batch(const struct device *dev, enum rpmh_state state,
 		     const struct tcs_cmd *cmd, u32 *n)
@@ -391,7 +438,11 @@ int rpmh_write_batch(const struct device *dev, enum rpmh_state state,
 	rpm_msgs = req->rpm_msgs;
 
 	for (i = 0; i < count; i++) {
-		__fill_rpmh_msg(rpm_msgs + i, state, cmd, n[i], false);
+		ret = __fill_rpmh_msg(rpm_msgs + i, state, cmd, n[i], false);
+		if (ret) {
+			kfree(ptr);
+			return ret;
+		}
 		cmd += n[i];
 	}
 
@@ -400,13 +451,17 @@ int rpmh_write_batch(const struct device *dev, enum rpmh_state state,
 		return 0;
 	}
 
+	refcount_set(&req->refs, 1);
 	for (i = 0; i < count; i++) {
 		struct completion *compl = &compls[i];
 
 		init_completion(compl);
 		rpm_msgs[i].completion = compl;
+		rpm_msgs[i].batch = req;
+		refcount_inc(&req->refs);
 		ret = rpmh_rsc_send_data(ctrlr_to_drv(ctrlr), &rpm_msgs[i].msg);
 		if (ret) {
+			refcount_dec(&req->refs);
 			pr_err("Error(%d) sending RPMH message addr=%#x\n",
 			       ret, rpm_msgs[i].msg.cmds[0].addr);
 			break;
@@ -417,19 +472,17 @@ int rpmh_write_batch(const struct device *dev, enum rpmh_state state,
 	while (i--) {
 		time_left = wait_for_completion_timeout(&compls[i], time_left);
 		if (!time_left) {
-			/*
-			 * Better hope they never finish because they'll signal
-			 * the completion that we're going to free once
-			 * we've returned from this function.
-			 */
+			/* Pending acknowledgments retain the batch after timeout. */
 			WARN_ON(1);
+			rpmh_rsc_log_busy(ctrlr_to_drv(ctrlr));
 			ret = -ETIMEDOUT;
 			goto exit;
 		}
 	}
 
 exit:
-	kfree(ptr);
+	if (refcount_dec_and_test(&req->refs))
+		kfree(ptr);
 
 	return ret;
 }
@@ -519,7 +572,7 @@ exit:
 }
 
 /**
- * rpmh_invalidate: Invalidate sleep and wake sets in batch_cache
+ * rpmh_invalidate() - Invalidate sleep and wake sets in batch_cache
  *
  * @dev: The device making the request
  *

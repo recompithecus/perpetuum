@@ -580,6 +580,24 @@ static const struct mtk_mmc_compatible mt6795_compat = {
 	.support_64g = false,
 };
 
+static const struct mtk_mmc_compatible mt6897_compat = {
+	.clk_div_bits = 12,
+	.recheck_sdio_irq = false,
+	.hs400_tune = false,
+	.needs_top_base = true,
+	.pad_tune_reg = MSDC_PAD_TUNE0,
+	.async_fifo = true,
+	.data_tune = true,
+	.busy_check = true,
+	.stop_clk_fix = true,
+	.stop_dly_sel = 3,
+	.pop_en_cnt = 8,
+	.enhance_rx = true,
+	.support_64g = true,
+	.support_new_tx = true,
+	.support_new_rx = true,
+};
+
 static const struct mtk_mmc_compatible mt7620_compat = {
 	.clk_div_bits = 8,
 	.recheck_sdio_irq = true,
@@ -717,6 +735,7 @@ static const struct of_device_id msdc_of_ids[] = {
 	{ .compatible = "mediatek,mt2712-mmc", .data = &mt2712_compat},
 	{ .compatible = "mediatek,mt6779-mmc", .data = &mt6779_compat},
 	{ .compatible = "mediatek,mt6795-mmc", .data = &mt6795_compat},
+	{ .compatible = "mediatek,mt6897-mmc", .data = &mt6897_compat},
 	{ .compatible = "mediatek,mt7620-mmc", .data = &mt7620_compat},
 	{ .compatible = "mediatek,mt7622-mmc", .data = &mt7622_compat},
 	{ .compatible = "mediatek,mt7986-mmc", .data = &mt7986_compat},
@@ -1298,11 +1317,18 @@ static void msdc_recheck_sdio_irq(struct msdc_host *host)
 
 static void msdc_track_cmd_data(struct msdc_host *host, struct mmc_command *cmd)
 {
+	struct mmc_host *mmc = mmc_from_priv(host);
+
 	if (host->error &&
 	    ((!mmc_op_tuning(cmd->opcode) && !host->hs400_tuning) ||
-	     cmd->error == -ETIMEDOUT))
-		dev_warn(host->dev, "%s: cmd=%d arg=%08X; host->error=0x%08X\n",
-			 __func__, cmd->opcode, cmd->arg, host->error);
+	     cmd->error == -ETIMEDOUT)) {
+		if (!mmc->card && cmd->error == -ETIMEDOUT)
+			dev_dbg(host->dev, "%s: cmd=%d arg=%08X; host->error=0x%08X\n",
+				__func__, cmd->opcode, cmd->arg, host->error);
+		else
+			dev_warn(host->dev, "%s: cmd=%d arg=%08X; host->error=0x%08X\n",
+				 __func__, cmd->opcode, cmd->arg, host->error);
+	}
 }
 
 static void msdc_request_done(struct msdc_host *host, struct mmc_request *mrq)
@@ -3135,9 +3161,7 @@ static int msdc_drv_probe(struct platform_device *pdev)
 	msdc_init_hw(host);
 
 	if (mmc->caps2 & MMC_CAP2_CQE) {
-		host->cq_host = devm_kzalloc(mmc->parent,
-					     sizeof(*host->cq_host),
-					     GFP_KERNEL);
+		host->cq_host = devm_kzalloc_obj(mmc->parent, *host->cq_host);
 		if (!host->cq_host) {
 			ret = -ENOMEM;
 			goto release;
@@ -3156,7 +3180,7 @@ static int msdc_drv_probe(struct platform_device *pdev)
 		msdc_cqe_cit_cal(host, 2350);
 	} else if (mmc->caps2 & MMC_CAP2_NO_SDIO) {
 		/* Use HSQ on eMMC/SD (but not on SDIO) if HW CQE not supported */
-		struct mmc_hsq *hsq = devm_kzalloc(&pdev->dev, sizeof(*hsq), GFP_KERNEL);
+		struct mmc_hsq *hsq = devm_kzalloc_obj(&pdev->dev, *hsq);
 		if (!hsq) {
 			ret = -ENOMEM;
 			goto release;

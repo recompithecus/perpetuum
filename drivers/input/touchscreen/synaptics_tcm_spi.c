@@ -60,6 +60,7 @@
 #include <drm/drm_panel.h>
 
 #include "synaptics_tcm_gesture.h"
+#include "synaptics_tcm_thp.h"
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
 #include <linux/spi/spi.h>
@@ -106,20 +107,14 @@
 #define SYNA_TCM_FRAME_RING			1024
 
 /*
- * A raw frame is a 64-byte header followed by the mutual capacitance image:
- * signed 16-bit differences from the untouched level, image row after image
- * row. Along a row the position runs in y, from row to row in x; the header
- * gives the nodes in a row and the number of rows. A finger peaks near 1000
- * over about 3 x 3 nodes, noise stays within 30, and a lifting finger falls
- * under 100 within a frame.
+ * A raw THP frame (0xc0) carries a 64-byte header followed by the mutual
+ * capacitance diff image (signed 16-bit nodes, row-major: rows run along x,
+ * columns along y). Processing lives in synaptics_tcm_thp.h. If the sensor
+ * stops streaming frames while raw-frame contacts are active (for instance
+ * after entering idle or dropping a lift-off frame on SPI), release them
+ * after SYNA_TCM_FRAME_TIMEOUT_MS.
  */
-#define SYNA_TCM_FRAME_HEADER_SIZE		64
-#define SYNA_TCM_FRAME_COLS			48
-#define SYNA_TCM_FRAME_ROWS			49
-#define SYNA_TCM_FRAME_TOUCH_LEVEL		200
-#define SYNA_TCM_FRAME_NOISE_LEVEL		30
-/* Nodes on each side of a finger's peak that its position is weighed over. */
-#define SYNA_TCM_FRAME_REACH			2
+#define SYNA_TCM_FRAME_TIMEOUT_MS		100
 
 #define SYNA_TCM_MODE_APPLICATION		0x01
 #define SYNA_TCM_MODE_HOST_DOWNLOAD		0x02
@@ -142,6 +137,8 @@
 #define SYNA_TCM_APP_STATUS_POLL_MS		100
 #define SYNA_TCM_APP_STATUS_TIMEOUT_MS		1000
 #define SYNA_TCM_RESUME_DELAY_MS		100
+/* Keeps the system up until a report that came while the bus slept is read */
+#define SYNA_TCM_WAKE_REPORT_MS			1000
 #define SYNA_TCM_READ_RETRY_US			5000
 #define SYNA_TCM_WRITE_DELAY_US			500
 
@@ -210,11 +207,13 @@ struct syna_tcm {
 	struct input_dev *gesture_input;
 	struct drm_panel_follower panel_follower;
 	bool has_panel, panel_off, gesture_mode, fod_contact, wake_suspend;
+	bool irq_deferred;
 	/*
-	 * The firmware took the factory layout with fingerprint-area gestures.
-	 * Otherwise it kept its own, which leads with the gesture id alone.
+	 * Gesture report prefix detected from the firmware's touch report
+	 * config: factory (0xc6/0xc7), standard TouchComm (0x1b), or id-only.
 	 */
-	bool fod_layout;
+	enum syna_tcm_gesture_layout gesture_layout;
+	unsigned int gesture_data_bytes;
 	u32 gesture_entries, gesture_exits, double_taps, fod_downs, fod_ups;
 	u32 gesture_errors, fod_rearms, fod_missed;
 	/* When a re-arm was last queued for a fingerprint touch never seen. */
@@ -234,6 +233,8 @@ struct syna_tcm {
 	/* Re-arms fingerprint-area detection after a lift with the panel off. */
 	struct work_struct fod_rearm_work;
 	struct delayed_work resume_work;
+	/* Releases stuck raw-frame contacts if the THP frame stream stops. */
+	struct delayed_work frame_timeout_work;
 
 	/* Serialises the (re)initialisation of the controller. */
 	struct mutex reset_lock;
@@ -282,9 +283,13 @@ struct syna_tcm {
 	unsigned int max_objects;
 	struct syna_tcm_object *objects;
 
-	/* Contacts found in a raw frame and the slots they are tracked in. */
-	struct input_mt_pos *frame_pos;
-	int *frame_slots;
+	/* Host-side THP raw-frame tracker and reusable scratch arrays. */
+	struct syna_tcm_thp_state thp;
+	struct syna_tcm_thp_scratch thp_scratch;
+	bool frame_active;
+	bool frame_reported;
+	unsigned long frame_deadline;
+	ktime_t frame_last_time;
 
 	/* When the controller last asked to be read. */
 	ktime_t irq_time;
@@ -518,6 +523,13 @@ static void syna_tcm_release_contacts(struct syna_tcm *ts)
 {
 	lockdep_assert_held(&ts->io_lock);
 
+	syna_tcm_thp_reset(&ts->thp);
+	ts->fod_contact = false;
+	ts->frame_active = false;
+	ts->frame_reported = false;
+	ts->frame_last_time = 0;
+	cancel_delayed_work(&ts->frame_timeout_work);
+
 	if (!ts->ready)
 		return;
 
@@ -651,8 +663,9 @@ static int syna_tcm_parse_touch_report(struct syna_tcm *ts)
 
 		bits = config[idx++];
 
-		/* Tuning data is skipped unchecked. */
-		if (code >= SYNA_TCM_TOUCH_TUNING_GAUSSIAN_WIDTHS) {
+		/* Multi-word gesture data and tuning fields are skipped unchecked. */
+		if (code == SYNA_TCM_TOUCH_GESTURE_DATA ||
+		    code >= SYNA_TCM_TOUCH_TUNING_GAUSSIAN_WIDTHS) {
 			offset += bits;
 			continue;
 		}
@@ -715,32 +728,39 @@ static bool syna_tcm_report_gesture(struct syna_tcm *ts)
 	struct syna_tcm_gesture gesture;
 	int error;
 
-	if (!ts->fod_layout) {
+	if (ts->gesture_layout == SYNA_TCM_GESTURE_LAYOUT_ID_ONLY) {
 		if (ts->gesture_mode && ts->payload_length &&
 		    ts->in[SYNA_TCM_HEADER_SIZE] == SYNA_TCM_GESTURE_DTAP)
 			syna_tcm_report_double_tap(ts);
 		return ts->gesture_mode;
 	}
 
-	error = syna_tcm_decode_gesture(&ts->in[SYNA_TCM_HEADER_SIZE],
-				       ts->payload_length, ts->max_x, ts->max_y,
-				       &gesture);
+	if (ts->gesture_layout == SYNA_TCM_GESTURE_LAYOUT_FACTORY)
+		error = syna_tcm_decode_gesture(&ts->in[SYNA_TCM_HEADER_SIZE],
+						ts->payload_length,
+						ts->max_x, ts->max_y,
+						&gesture);
+	else
+		error = syna_tcm_decode_standard_gesture(&ts->in[SYNA_TCM_HEADER_SIZE],
+							 ts->payload_length,
+							 ts->gesture_data_bytes,
+							 ts->max_x, ts->max_y,
+							 &gesture);
 	if (error) {
 		ts->gesture_errors++;
-		if (ts->fod_contact) {
+		if (ts->fod_contact)
 			syna_tcm_release_contacts(ts);
-			ts->fod_contact = false;
-		}
 		return true;
 	}
 
 	if (gesture.code == SYNA_TCM_GESTURE_DTAP && ts->gesture_mode) {
 		syna_tcm_report_double_tap(ts);
-	} else if (gesture.code == SYNA_TCM_GESTURE_FOD_DOWN &&
+	} else if (syna_tcm_gesture_is_fod_down(gesture.code) &&
 		   (ts->gesture_mode || ts->fod_contact)) {
 		if (!ts->fod_contact) {
 			ts->fod_downs++;
 			pm_wakeup_event(&ts->spi->dev, 1000);
+			input_set_timestamp(ts->input, ts->irq_time);
 			input_mt_slot(ts->input, 0);
 			input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, true);
 			touchscreen_report_pos(ts->input, &ts->prop,
@@ -753,9 +773,9 @@ static bool syna_tcm_report_gesture(struct syna_tcm *ts)
 	} else if (gesture.code == SYNA_TCM_GESTURE_FOD_UP && ts->fod_contact) {
 		ts->fod_ups++;
 		syna_tcm_release_contacts(ts);
-		ts->fod_contact = false;
 		return true;
-	} else if (gesture.code == SYNA_TCM_GESTURE_NONE && ts->gesture_mode) {
+	} else if (gesture.code == SYNA_TCM_GESTURE_NONE && ts->gesture_mode &&
+		   ts->gesture_layout == SYNA_TCM_GESTURE_LAYOUT_FACTORY) {
 		/*
 		 * This firmware sends no FOD up. After a down it reports
 		 * continuously, with no gesture once the finger has lifted,
@@ -771,7 +791,6 @@ static bool syna_tcm_report_gesture(struct syna_tcm *ts)
 		if (ts->fod_contact) {
 			ts->fod_ups++;
 			syna_tcm_release_contacts(ts);
-			ts->fod_contact = false;
 		} else if (time_before(jiffies, ts->fod_missed_at + HZ / 2)) {
 			return true;
 		} else {
@@ -894,46 +913,62 @@ static void syna_tcm_handle_response(struct syna_tcm *ts)
 	complete(&ts->cmd_done);
 }
 
-struct syna_tcm_image {
-	const u8 *nodes;
-	int rows;
-	int cols;
-};
-
-static int syna_tcm_frame_node(const struct syna_tcm_image *image,
-			       int row, int col)
+static int syna_tcm_frame_ensure_scratch(struct syna_tcm *ts,
+					 unsigned int n_nodes)
 {
-	if (row < 0 || row >= image->rows || col < 0 || col >= image->cols)
+	struct syna_tcm_thp_scratch *sc = &ts->thp_scratch;
+	unsigned short *comp, *queue, *cells, *vis;
+
+	if (n_nodes <= sc->cap)
 		return 0;
 
-	return (s16)get_unaligned_le16(&image->nodes[2 * (row * image->cols + col)]);
+	comp = krealloc_array(sc->comp, n_nodes, sizeof(*comp), GFP_KERNEL);
+	if (!comp)
+		return -ENOMEM;
+	sc->comp = comp;
+
+	queue = krealloc_array(sc->queue, n_nodes, sizeof(*queue), GFP_KERNEL);
+	if (!queue)
+		return -ENOMEM;
+	sc->queue = queue;
+
+	cells = krealloc_array(sc->cells, n_nodes, sizeof(*cells), GFP_KERNEL);
+	if (!cells)
+		return -ENOMEM;
+	sc->cells = cells;
+
+	vis = krealloc_array(sc->vis, n_nodes, sizeof(*vis), GFP_KERNEL);
+	if (!vis)
+		return -ENOMEM;
+	sc->vis = vis;
+	memset(sc->vis, 0, n_nodes * sizeof(*sc->vis));
+	sc->vis_gen = 0;
+	sc->cap = n_nodes;
+
+	return 0;
 }
 
-/* Maps a position in 1/256 nodes, node centres at n + 128, to 0..max. */
-static unsigned int syna_tcm_frame_scale(int pos, unsigned int nodes,
-					 unsigned int max)
+static void syna_tcm_frame_timeout_work(struct work_struct *work)
 {
-	return clamp((pos + 128) * (int)(max + 1) / (int)(nodes * 256), 0, (int)max);
+	struct syna_tcm *ts = container_of(to_delayed_work(work),
+					   struct syna_tcm, frame_timeout_work);
+
+	guard(mutex)(&ts->io_lock);
+
+	if (!ts->ready || !ts->frame_active)
+		return;
+	if (time_before(jiffies, ts->frame_deadline))
+		return;
+
+	dev_dbg(&ts->spi->dev, "THP frame timeout, releasing contacts\n");
+	syna_tcm_release_contacts(ts);
 }
 
-/*
- * A finger is a node above the touch level that no neighbour exceeds (of
- * equal ones the first in the image), at the centroid of the nodes above
- * noise within reach of it. The reach takes in the whole finger: a 3 x 3
- * patch drops a row of it each time the peak moves to the next node, and
- * the position jumps by a quarter node. The input core tracks the fingers
- * from frame to frame.
- */
 static void syna_tcm_report_frame(struct syna_tcm *ts)
 {
-	const u8 *header = &ts->in[SYNA_TCM_HEADER_SIZE];
-	struct syna_tcm_image image = {
-		.nodes = &header[SYNA_TCM_FRAME_HEADER_SIZE],
-		.rows = header[SYNA_TCM_FRAME_ROWS],
-		.cols = header[SYNA_TCM_FRAME_COLS],
-	};
-	unsigned int count = 0;
-	int row, col, dr, dc, i;
+	const u8 *frame = &ts->in[SYNA_TCM_HEADER_SIZE];
+	int rows, cols, error, dt_ms = 4, any_tracked = 0;
+	unsigned int reported, si;
 
 	lockdep_assert_held(&ts->io_lock);
 
@@ -941,68 +976,70 @@ static void syna_tcm_report_frame(struct syna_tcm *ts)
 	if (!ts->report_touch || ts->gesture_mode)
 		return;
 
-	if (ts->payload_length < SYNA_TCM_FRAME_HEADER_SIZE + 2 * image.rows * image.cols) {
+	error = syna_tcm_thp_parse_header(frame, ts->payload_length,
+					  &rows, &cols);
+	if (error) {
 		dev_err_ratelimited(&ts->spi->dev,
-				    "frame of %u bytes is too short for %u rows of %u nodes\n",
-				    ts->payload_length, image.rows, image.cols);
+				    "invalid raw frame (%u bytes): %d\n",
+				    ts->payload_length, error);
 		return;
 	}
 
-	for (row = 0; row < image.rows && count < ts->max_objects; row++) {
-		for (col = 0; col < image.cols && count < ts->max_objects; col++) {
-			int value = syna_tcm_frame_node(&image, row, col);
-			int sum = 0, sum_row = 0, sum_col = 0;
-			bool peak = value >= SYNA_TCM_FRAME_TOUCH_LEVEL;
+	if (syna_tcm_frame_ensure_scratch(ts, (unsigned int)(rows * cols)))
+		return;
 
-			for (dr = -1; peak && dr <= 1; dr++) {
-				for (dc = -1; dc <= 1; dc++) {
-					int n = syna_tcm_frame_node(&image, row + dr, col + dc);
+	if (ts->frame_last_time) {
+		s64 dt_us = ktime_us_delta(ts->irq_time, ts->frame_last_time);
 
-					if (n > value || (n == value &&
-							  (dr < 0 || (dr == 0 && dc < 0))))
-						peak = false;
-				}
-			}
-			if (!peak)
-				continue;
-
-			for (dr = -SYNA_TCM_FRAME_REACH; dr <= SYNA_TCM_FRAME_REACH; dr++) {
-				for (dc = -SYNA_TCM_FRAME_REACH; dc <= SYNA_TCM_FRAME_REACH; dc++) {
-					int n = syna_tcm_frame_node(&image, row + dr, col + dc) -
-						SYNA_TCM_FRAME_NOISE_LEVEL;
-
-					if (n > 0) {
-						sum += n;
-						sum_row += n * dr;
-						sum_col += n * dc;
-					}
-				}
-			}
-
-			ts->frame_pos[count].x =
-				syna_tcm_frame_scale(row * 256 + sum_row * 256 / sum,
-						     image.rows, ts->max_x);
-			ts->frame_pos[count].y =
-				syna_tcm_frame_scale(col * 256 + sum_col * 256 / sum,
-						     image.cols, ts->max_y);
-			count++;
+		if (ts->frame_active &&
+		    dt_us > (s64)SYNA_TCM_FRAME_TIMEOUT_MS * USEC_PER_MSEC) {
+			/* Gap exceeded watchdog before work ran: clear stale slots first. */
+			syna_tcm_release_contacts(ts);
+			dt_ms = 4;
+		} else {
+			dt_ms = clamp_t(s64, DIV_ROUND_CLOSEST_ULL(max_t(s64, dt_us, 1000),
+								   USEC_PER_MSEC),
+					1, SYNA_TCM_FRAME_TIMEOUT_MS);
 		}
 	}
+	ts->frame_last_time = ts->irq_time;
 
-	if (input_mt_assign_slots(ts->input, ts->frame_slots, ts->frame_pos,
-				  count, ts->max_x / 4))
-		return;
+	reported = syna_tcm_thp_process(&ts->thp,
+					&frame[SYNA_TCM_THP_HEADER_SIZE],
+					rows, cols, ts->max_x, ts->max_y,
+					dt_ms, &ts->thp_scratch, &any_tracked);
 
-	input_set_timestamp(ts->input, ts->irq_time);
-	for (i = 0; i < count; i++) {
-		input_mt_slot(ts->input, ts->frame_slots[i]);
-		input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, true);
-		touchscreen_report_pos(ts->input, &ts->prop, ts->frame_pos[i].x,
-				       ts->frame_pos[i].y, true);
+	if (reported || ts->frame_reported ||
+	    (ts->fod_contact && !any_tracked)) {
+		input_set_timestamp(ts->input, ts->irq_time);
+		ts->fod_contact = false;
+		for (si = 0; si < ts->thp.max_slots; si++) {
+			const struct syna_tcm_thp_slot *s = &ts->thp.slots[si];
+
+			if (s->state < SYNA_TCM_THP_LOCKED)
+				continue;
+
+			input_mt_slot(ts->input, si);
+			input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, true);
+			touchscreen_report_pos(ts->input, &ts->prop,
+					       s->out_x, s->out_y, true);
+		}
+
+		input_mt_sync_frame(ts->input);
+		input_sync(ts->input);
+		ts->frame_reported = reported > 0;
 	}
 
-	input_mt_sync_frame(ts->input);
-	input_sync(ts->input);
+	if (any_tracked) {
+		unsigned long delay = msecs_to_jiffies(SYNA_TCM_FRAME_TIMEOUT_MS);
+
+		ts->frame_active = true;
+		ts->frame_deadline = jiffies + delay;
+		mod_delayed_work(system_dfl_wq, &ts->frame_timeout_work, delay);
+	} else if (ts->frame_active) {
+		ts->frame_active = false;
+		cancel_delayed_work(&ts->frame_timeout_work);
+	}
 }
 
 static void syna_tcm_handle_frame(struct syna_tcm *ts)
@@ -1020,10 +1057,11 @@ static void syna_tcm_handle_frame(struct syna_tcm *ts)
 		if (!ts->frames)
 			return;
 		ts->frame_length = ts->payload_length;
-		dev_info(&ts->spi->dev, "raw frames of %u bytes, %u rows of %u nodes\n",
-			 ts->frame_length,
-			 ts->in[SYNA_TCM_HEADER_SIZE + SYNA_TCM_FRAME_ROWS],
-			 ts->in[SYNA_TCM_HEADER_SIZE + SYNA_TCM_FRAME_COLS]);
+		if (ts->frame_length >= SYNA_TCM_THP_HEADER_SIZE)
+			dev_info(&ts->spi->dev, "raw frames of %u bytes, %u rows of %u nodes\n",
+				 ts->frame_length,
+				 ts->in[SYNA_TCM_HEADER_SIZE + SYNA_TCM_THP_ROWS_OFF],
+				 ts->in[SYNA_TCM_HEADER_SIZE + SYNA_TCM_THP_COLS_OFF]);
 	}
 
 	if (ts->payload_length != ts->frame_length) {
@@ -1061,6 +1099,18 @@ static irqreturn_t syna_tcm_irq(int irq, void *data)
 	int ret;
 
 	guard(mutex)(&ts->io_lock);
+
+	if (ts->wake_suspend) {
+		/*
+		 * The report waits in the controller until the SPI bus has
+		 * resumed. The level IRQ would fire until then: keep it off,
+		 * syna_tcm_resume() turns it on again.
+		 */
+		disable_irq_nosync(irq);
+		ts->irq_deferred = true;
+		pm_wakeup_dev_event(&ts->spi->dev, SYNA_TCM_WAKE_REPORT_MS, true);
+		return IRQ_HANDLED;
+	}
 
 	ret = syna_tcm_read_message(ts);
 	if (ret < 0) {
@@ -1324,17 +1374,19 @@ static int syna_tcm_get_report_config(struct syna_tcm *ts)
 	if (!ts->has_panel)
 		return 0;
 
-	ts->fod_layout = ts->config_length >= sizeof(syna_tcm_gesture_config) &&
-			 !memcmp(ts->config, syna_tcm_gesture_config,
-				 sizeof(syna_tcm_gesture_config));
-	/* Xiaomi's firmware keeps its own layout; a leading gesture id still wakes. */
-	if (!ts->fod_layout &&
-	    (ts->config_length < 2 ||
-	     ts->config[0] != SYNA_TCM_TOUCH_GESTURE_ID || ts->config[1] != 8)) {
+	error = syna_tcm_gesture_parse_config(ts->config, ts->config_length,
+					      syna_tcm_gesture_config,
+					      sizeof(syna_tcm_gesture_config),
+					      &ts->gesture_layout,
+					      &ts->gesture_data_bytes);
+	if (error) {
 		dev_err(&ts->spi->dev, "report layout without a gesture id: %*ph\n",
 			min(ts->config_length, 32U), ts->config);
-		return -EPROTO;
+		return error;
 	}
+
+	dev_dbg(&ts->spi->dev, "gesture layout %u (%u data bytes)\n",
+		ts->gesture_layout, ts->gesture_data_bytes);
 
 	return 0;
 }
@@ -1569,6 +1621,10 @@ static void syna_tcm_free_buffers(void *data)
 	kfree(ts->fill);
 	kfree(ts->resp);
 	kfree(ts->config);
+	kfree(ts->thp_scratch.comp);
+	kfree(ts->thp_scratch.queue);
+	kfree(ts->thp_scratch.cells);
+	kfree(ts->thp_scratch.vis);
 	kvfree(ts->frames);
 }
 
@@ -1580,11 +1636,13 @@ static void syna_tcm_stop(void *data)
 	scoped_guard(mutex, &ts->io_lock) {
 		ts->ready = false;
 		ts->report_touch = false;
+		ts->frame_active = false;
 	}
 
 	cancel_work_sync(&ts->reinit_work);
 	cancel_work_sync(&ts->fod_rearm_work);
 	cancel_delayed_work_sync(&ts->resume_work);
+	cancel_delayed_work_sync(&ts->frame_timeout_work);
 }
 
 static int syna_tcm_setup_input(struct syna_tcm *ts)
@@ -1607,12 +1665,9 @@ static int syna_tcm_setup_input(struct syna_tcm *ts)
 	if (!ts->objects)
 		return -ENOMEM;
 
-	ts->frame_pos = devm_kcalloc(dev, ts->max_objects,
-				     sizeof(*ts->frame_pos), GFP_KERNEL);
-	ts->frame_slots = devm_kcalloc(dev, ts->max_objects,
-				       sizeof(*ts->frame_slots), GFP_KERNEL);
-	if (!ts->frame_pos || !ts->frame_slots)
-		return -ENOMEM;
+	ts->thp.max_slots = min_t(unsigned int, ts->max_objects,
+				  SYNA_TCM_THP_MAX_SLOTS);
+	syna_tcm_thp_reset(&ts->thp);
 
 	input->name = SYNA_TCM_INPUT_NAME;
 	input->id.bustype = BUS_SPI;
@@ -1621,10 +1676,8 @@ static int syna_tcm_setup_input(struct syna_tcm *ts)
 	input_set_abs_params(input, ABS_MT_POSITION_Y, 0, ts->max_y, 0, 0);
 	touchscreen_parse_properties(input, true, &ts->prop);
 
-	/* Tracking is for raw frames, which carry no contact ids. */
 	error = input_mt_init_slots(input, ts->max_objects,
-				    INPUT_MT_DIRECT | INPUT_MT_DROP_UNUSED |
-				    INPUT_MT_TRACK);
+				    INPUT_MT_DIRECT | INPUT_MT_DROP_UNUSED);
 	if (error)
 		return dev_err_probe(dev, error, "failed to init MT slots\n");
 
@@ -1696,10 +1749,26 @@ static int syna_tcm_apply_mode(struct syna_tcm *ts, bool screen_off)
 		if (screen_off && !ts->fod_contact)
 			syna_tcm_release_contacts(ts);
 	}
-	/* Factory mask bit zero enables double tap; TOUCH_HOLD is independent.
+	/*
+	 * Factory mask bit zero enables double tap; TOUCH_HOLD is independent.
 	 * These are volatile dynamic settings, never firmware/flash writes.
+	 * Standard TouchComm firmware (such as Xiaomi's S3910 THP) configures
+	 * the gesture mask and touch-hold before entering low-power gesture
+	 * mode, and disables touch-hold with 0 when leaving it.
 	 */
-	if (screen_off) {
+	if (ts->gesture_layout == SYNA_TCM_GESTURE_LAYOUT_STANDARD) {
+		if (screen_off) {
+			error = syna_tcm_config_value(ts, SYNA_TCM_DC_GESTURE_MASK, 1);
+			if (!error)
+				error = syna_tcm_config_value(ts, SYNA_TCM_DC_TOUCH_HOLD, 1);
+			if (!error)
+				error = syna_tcm_config_value(ts, SYNA_TCM_DC_GESTURE, 1);
+		} else {
+			error = syna_tcm_config_value(ts, SYNA_TCM_DC_GESTURE, 0);
+			if (!error)
+				error = syna_tcm_config_value(ts, SYNA_TCM_DC_TOUCH_HOLD, 0);
+		}
+	} else if (screen_off) {
 		error = syna_tcm_config_value(ts, SYNA_TCM_DC_GESTURE, 1);
 		if (!error)
 			error = syna_tcm_config_value(ts, SYNA_TCM_DC_GESTURE_MASK, 1);
@@ -1715,14 +1784,25 @@ static int syna_tcm_apply_mode(struct syna_tcm *ts, bool screen_off)
 		if (!error) {
 			ts->gesture_mode = screen_off;
 			ts->report_touch = true;
-			if (screen_off)
+			if (screen_off) {
 				ts->gesture_entries++;
-			else
+			} else {
 				ts->gesture_exits++;
+				if (ts->fod_contact && ts->frame_length) {
+					unsigned long delay =
+						msecs_to_jiffies(SYNA_TCM_FRAME_TIMEOUT_MS);
+
+					ts->frame_last_time = 0;
+					ts->frame_active = true;
+					ts->frame_deadline = jiffies + delay;
+					mod_delayed_work(system_dfl_wq,
+							 &ts->frame_timeout_work,
+							 delay);
+				}
+			}
 		} else {
 			ts->gesture_errors++;
 			syna_tcm_release_contacts(ts);
-			ts->fod_contact = false;
 		}
 	}
 	if (!error && !screen_off)
@@ -1934,6 +2014,7 @@ static int syna_tcm_probe(struct spi_device *spi)
 	/* jiffies start near wrap-around: do not hold back the first one. */
 	ts->fod_missed_at = jiffies - HZ;
 	INIT_DELAYED_WORK(&ts->resume_work, syna_tcm_resume_work);
+	INIT_DELAYED_WORK(&ts->frame_timeout_work, syna_tcm_frame_timeout_work);
 
 	error = devm_add_action_or_reset(dev, syna_tcm_free_buffers, ts);
 	if (error)
@@ -2064,6 +2145,7 @@ static int syna_tcm_suspend(struct device *dev)
 	int error;
 
 	cancel_delayed_work_sync(&ts->resume_work);
+	cancel_delayed_work_sync(&ts->frame_timeout_work);
 	cancel_work_sync(&ts->reinit_work);
 
 	if (ts->has_panel && device_may_wakeup(dev)) {
@@ -2086,8 +2168,9 @@ static int syna_tcm_suspend(struct device *dev)
 			ts->suspended = true;
 			ts->wake_suspend = true;
 		}
-		/* PM wakeirq masks delivery while SPI is asleep, then replays
-		 * the pending level IRQ after the bus resumes. No reset needed.
+		cancel_delayed_work_sync(&ts->frame_timeout_work);
+		/* An IRQ from here on ends the suspend; its report is read
+		 * once the bus has resumed. No reset needed.
 		 */
 		return 0;
 	}
@@ -2104,6 +2187,7 @@ static int syna_tcm_suspend(struct device *dev)
 
 	cancel_work_sync(&ts->reinit_work);
 	cancel_work_sync(&ts->fod_rearm_work);
+	cancel_delayed_work_sync(&ts->frame_timeout_work);
 
 	if (syna_tcm_mode(ts) == SYNA_TCM_MODE_APPLICATION &&
 	    le16_to_cpu(ts->app_info.status) == SYNA_TCM_APP_STATUS_OK) {
@@ -2129,6 +2213,10 @@ static int syna_tcm_resume(struct device *dev)
 		guard(mutex)(&ts->io_lock);
 		ts->suspended = false;
 		ts->wake_suspend = false;
+		if (ts->irq_deferred) {
+			ts->irq_deferred = false;
+			enable_irq(ts->spi->irq);
+		}
 		if (!ts->panel_off)
 			mod_delayed_work(system_dfl_wq, &ts->resume_work,
 				msecs_to_jiffies(SYNA_TCM_RESUME_DELAY_MS));

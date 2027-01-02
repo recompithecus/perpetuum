@@ -900,13 +900,10 @@
 			resets = <&gcc GCC_QUSB2PHY_PRIM_BCR>;
 		};
 
-		usb_1: usb@a6f8800 {
-			compatible = "qcom,sm7250-dwc3", "qcom,dwc3";
-			reg = <0x0 0x0a6f8800 0x0 0x400>;
+		usb_1: usb@a600000 {
+			compatible = "qcom,sm7250-dwc3", "qcom,snps-dwc3";
+			reg = <0x0 0x0a600000 0x0 0xfc100>;
 			status = "disabled";
-			#address-cells = <2>;
-			#size-cells = <2>;
-			ranges;
 
 			clocks = <&gcc GCC_CFG_NOC_USB3_PRIM_AXI_CLK>,
 				 <&gcc GCC_USB30_PRIM_MASTER_CLK>,
@@ -925,11 +922,13 @@
 					  <&gcc GCC_USB30_PRIM_MASTER_CLK>;
 			assigned-clock-rates = <19200000>, <66666667>;
 
-			interrupts-extended = <&intc GIC_SPI 144 IRQ_TYPE_LEVEL_HIGH>,
+			interrupts-extended = <&intc GIC_SPI 240 IRQ_TYPE_LEVEL_HIGH>,
+					      <&intc GIC_SPI 144 IRQ_TYPE_LEVEL_HIGH>,
 					      <&pdc 14 IRQ_TYPE_EDGE_BOTH>,
 					      <&pdc 15 IRQ_TYPE_EDGE_BOTH>,
 					      <&pdc 9 IRQ_TYPE_LEVEL_HIGH>;
-			interrupt-names = "pwr_event",
+			interrupt-names = "dwc_usb3",
+					  "pwr_event",
 					  "dp_hs_phy_irq",
 					  "dm_hs_phy_irq",
 					  "ss_phy_irq";
@@ -941,34 +940,31 @@
 					<&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_USB3 0>;
 			interconnect-names = "usb-ddr", "apps-usb";
 
+			iommus = <&apps_smmu 0xe0 0x0>;
+
+			phys = <&usb_1_hsphy>;
+			phy-names = "usb2-phy";
+
 			wakeup-source;
 
 			/* No SS PHY described yet: run the controller HS-only */
 			qcom,select-utmi-as-pipe-clk;
 
-			usb_1_dwc3: usb@a600000 {
-				compatible = "snps,dwc3";
-				reg = <0x0 0x0a600000 0x0 0xcd00>;
-				iommus = <&apps_smmu 0xe0 0x0>;
-				interrupts = <GIC_SPI 240 IRQ_TYPE_LEVEL_HIGH>;
-				phys = <&usb_1_hsphy>;
-				phy-names = "usb2-phy";
-				snps,dis_u2_susphy_quirk;
-				snps,dis_enblslpm_quirk;
-				snps,dis-u1-entry-quirk;
-				snps,dis-u2-entry-quirk;
-				maximum-speed = "high-speed";
-				usb-role-switch;
+			snps,dis_u2_susphy_quirk;
+			snps,dis_enblslpm_quirk;
+			snps,dis-u1-entry-quirk;
+			snps,dis-u2-entry-quirk;
+			maximum-speed = "high-speed";
+			usb-role-switch;
 
-				ports {
-					#address-cells = <1>;
-					#size-cells = <0>;
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
 
-					port@0 {
-						reg = <0>;
+				port@0 {
+					reg = <0>;
 
-						usb_1_dwc3_hs_out: endpoint {
-						};
+					usb_1_dwc3_hs_out: endpoint {
 					};
 				};
 			};
@@ -993,20 +989,25 @@
 
 			power-domains = <&videocc MVSC_GDSC>,
 					<&videocc MVS0_GDSC>,
+					<&videocc MVS1_GDSC>,
 					<&rpmhpd RPMHPD_CX>;
-			power-domain-names = "venus", "vcodec0", "cx";
+			power-domain-names = "venus", "vcodec0", "vcodec1", "cx";
 			operating-points-v2 = <&venus_opp_table>;
 
 			clocks = <&videocc VIDEOCC_MVSC_CORE_CLK>,
 				 <&videocc VIDEOCC_VENUS_AHB_CLK>,
 				 <&videocc VIDEOCC_MVSC_CTL_AXI_CLK>,
 				 <&videocc VIDEOCC_MVS0_CORE_CLK>,
-				 <&videocc VIDEOCC_MVS0_AXI_CLK>;
+				 <&videocc VIDEOCC_MVS0_AXI_CLK>,
+				 <&videocc VIDEOCC_MVS1_CORE_CLK>,
+				 <&videocc VIDEOCC_MVS1_AXI_CLK>;
 			clock-names = "core",
 				      "iface",
 				      "bus",
 				      "vcodec0_core",
-				      "vcodec0_bus";
+				      "vcodec0_bus",
+				      "vcodec1_core",
+				      "vcodec1_bus";
 
 			iommus = <&apps_smmu 0x1380 0x60>,
 				 <&apps_smmu 0x1360 0x0>;
@@ -1035,6 +1036,11 @@
 					opp-hz = /bits/ 64 <365000000>;
 					required-opps = <&rpmhpd_opp_svs_l1>;
 				};
+			};
+
+			secure-non-pixel {
+				compatible = "qcom,sm7250-venus-cp-nonpixel";
+				iommus = <&apps_smmu 0x1304 0xe0>;
 			};
 		};
 
@@ -1250,6 +1256,16 @@
 					  "vfe_lite";
 
 			/* No interconnect provider yet: camss skips bandwidth votes */
+
+			interconnects = <&gem_noc MASTER_AMPSS_M0 QCOM_ICC_TAG_ACTIVE_ONLY
+					 &config_noc SLAVE_CAMERA_CFG QCOM_ICC_TAG_ACTIVE_ONLY>,
+					<&mmss_noc MASTER_CAMNOC_HF0 QCOM_ICC_TAG_ALWAYS
+					 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>,
+					<&mmss_noc MASTER_CAMNOC_HF1 QCOM_ICC_TAG_ALWAYS
+					 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>,
+					<&mmss_noc MASTER_CAMNOC_SF QCOM_ICC_TAG_ALWAYS
+					 &mc_virt SLAVE_EBI_CH0 QCOM_ICC_TAG_ALWAYS>;
+			interconnect-names = "ahb", "hf_0_mnoc", "hf_1_mnoc", "sf_mnoc";
 
 			iommus = <&apps_smmu 0x800 0x5e0>;
 			qcom,cdm = <&cpas_cdm>;

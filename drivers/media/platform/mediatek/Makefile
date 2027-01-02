@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0-only
 obj-y += isp6s/
+obj-y += isp7sp/
 obj-y += jpeg/
 obj-y += mdp/
 obj-y += vcodec/
+obj-y += vcodec-vcp/
 obj-y += vpu/
 obj-y += mdp3/

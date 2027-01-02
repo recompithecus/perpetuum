@@ -2000,7 +2000,7 @@
 				status = "disabled";
 			};
 
-			i2c16: i2c@198c000  {
+			i2c16: i2c@198c000 {
 				compatible = "qcom,geni-i2c";
 				reg = <0x0 0x0198c000 0x0 0x4000>;
 				interrupts = <GIC_SPI 585 IRQ_TYPE_LEVEL_HIGH>;
@@ -2476,13 +2476,18 @@
 			      <0x0 0x40000f20 0x0 0xa8>,
 			      <0x0 0x40001000 0x0 0x1000>,
 			      <0x0 0x40100000 0x0 0x100000>,
-			      <0x0 0x01c03000 0x0 0x1000>;
+			      <0x0 0x01c03000 0x0 0x1000>,
+			      <0x0 0x01d07000 0x0 0x2000>;
 			reg-names = "parf",
 				    "dbi",
 				    "elbi",
 				    "atu",
 				    "config",
-				    "mhi";
+				    "mhi",
+				    "pcie_sm";
+			qcom,crm = <&pcie_crm>;
+			qcom,pcie-pdc = <&pcie_pdc>;
+			qcom,clkreq-tlmm = <&tlmm>;
 			#address-cells = <3>;
 			#size-cells = <2>;
 			ranges = <0x01000000 0x0 0x00000000 0x0 0x40200000 0x0 0x100000>,
@@ -2646,6 +2651,16 @@
 			#phy-cells = <0>;
 
 			status = "disabled";
+		};
+
+		pcie_crm: power-management@1d01000 {
+			compatible = "qcom,kaanapali-pcie-crm";
+			reg = <0x0 0x01d01000 0x0 0x2000>,
+			      <0x0 0x01d03800 0x0 0x2000>,
+			      <0x0 0x01d05e00 0x0 0x200>;
+			reg-names = "base",
+				    "crm_c",
+				    "common";
 		};
 
 		ufs_mem_phy: phy@1d80000 {
@@ -5086,6 +5101,11 @@
 			interrupt-controller;
 		};
 
+		pcie_pdc: system-controller@b370000 {
+			compatible = "qcom,kaanapali-pcie-pdc", "syscon";
+			reg = <0x0 0x0b370000 0x0 0x10000>;
+		};
+
 		tsens0: thermal-sensor@c229000 {
 			compatible = "qcom,kaanapali-tsens", "qcom,tsens-v2";
 			reg = <0x0 0x0c229000 0x0 0x1000>,
@@ -5982,11 +6002,11 @@
 			};
 
 			qup_uart7_default: qup-uart7-state {
-				 /* TX, RX */
-				 pins = "gpio62", "gpio63";
-				 function = "qup1_se7";
-				 drive-strength = <2>;
-				 bias-disable;
+				/* TX, RX */
+				pins = "gpio62", "gpio63";
+				function = "qup1_se7";
+				drive-strength = <2>;
+				bias-disable;
 			};
 
 			qup_uart17_default: qup-uart17-default-state {
@@ -7780,19 +7800,18 @@
 			};
 		};
 
-		/* Cluster 0 */
-		pmu@310b3400 {
-			compatible = "qcom,kaanapali-cpu-bwmon", "qcom,sdm845-bwmon";
-			reg = <0x0 0x310b3400 0x0 0x600>;
+		pmu@31091000 {
+			compatible = "qcom,kaanapali-llcc-bwmon", "qcom,sc7280-llcc-bwmon";
+			reg = <0x0 0x31091000 0x0 0x1000>;
 
-			interrupts = <GIC_SPI 581 IRQ_TYPE_LEVEL_HIGH>;
+			interrupts = <GIC_SPI 81 IRQ_TYPE_LEVEL_HIGH>;
 
-			interconnects = <&gem_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
+			interconnects = <&mc_virt MASTER_LLCC QCOM_ICC_TAG_ACTIVE_ONLY
 					 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ACTIVE_ONLY>;
 
-			operating-points-v2 = <&cpu_bwmon_opp_table>;
+			operating-points-v2 = <&llcc_bwmon_opp_table>;
 
-			cpu_bwmon_opp_table: opp-table {
+			llcc_bwmon_opp_table: opp-table {
 				compatible = "operating-points-v2";
 
 				opp-0 {
@@ -7841,6 +7860,59 @@
 			};
 		};
 
+		/* Cluster 0 */
+		pmu@310b3400 {
+			compatible = "qcom,kaanapali-cpu-bwmon", "qcom,sdm845-bwmon";
+			reg = <0x0 0x310b3400 0x0 0x600>;
+
+			interrupts = <GIC_SPI 581 IRQ_TYPE_LEVEL_HIGH>;
+
+			interconnects = <&gem_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
+					 &gem_noc SLAVE_LLCC QCOM_ICC_TAG_ACTIVE_ONLY>;
+
+			operating-points-v2 = <&cpu_bwmon_opp_table>;
+
+			cpu_bwmon_opp_table: opp-table {
+				compatible = "operating-points-v2";
+
+				opp-0 {
+					opp-peak-kBps = <4512000>;
+				};
+
+				opp-1 {
+					opp-peak-kBps = <5600000>;
+				};
+
+				opp-2 {
+					opp-peak-kBps = <8528000>;
+				};
+
+				opp-3 {
+					opp-peak-kBps = <9689600>;
+				};
+
+				opp-4 {
+					opp-peak-kBps = <12896000>;
+				};
+
+				opp-5 {
+					opp-peak-kBps = <14928000>;
+				};
+
+				opp-6 {
+					opp-peak-kBps = <17056000>;
+				};
+
+				opp-7 {
+					opp-peak-kBps = <19376000>;
+				};
+
+				opp-8 {
+					opp-peak-kBps = <21600000>;
+				};
+			};
+		};
+
 		/* Cluster 1 */
 		pmu@310b7400 {
 			compatible = "qcom,kaanapali-cpu-bwmon", "qcom,sdm845-bwmon";
@@ -7849,7 +7921,7 @@
 			interrupts = <GIC_SPI 581 IRQ_TYPE_LEVEL_HIGH>;
 
 			interconnects = <&gem_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
-					 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ACTIVE_ONLY>;
+					 &gem_noc SLAVE_LLCC QCOM_ICC_TAG_ACTIVE_ONLY>;
 
 			operating-points-v2 = <&cpu_bwmon_opp_table>;
 		};

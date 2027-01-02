@@ -1416,12 +1416,13 @@
 		ranges;
 
 		/* The init_boot every phone shares carries the boot userspace. */
-		bootargs = "rdinit=/init console=tty0 panic=0 loglevel=7 log_buf_len=2M bootconfig";
+		bootargs = "rdinit=/init console=tty0 panic=0 loglevel=7 log_buf_len=2M bootconfig mem_sleep_default=s2idle";
 
 		fdt-handoff {
 			stock-compatible = "qcom,canoe";
 			stock-model = "Qualcomm Technologies, Inc. Canoe MTP,infiniti";
-			stock-bootargs = "oplusboot.prjname=24863";
+			stock-bootargs = "oplusboot.prjname=24831",
+					 "oplusboot.prjname=24863";
 			keep-initrd;
 		};
 
@@ -1839,6 +1840,8 @@
 };
 
 &pcie0 {
+	/* WCN7860 runs at Gen2 on the vendor stack, which CESTA needs */
+	max-link-speed = <2>;
 	pinctrl-0 = <&pcie0_default_state>;
 	pinctrl-names = "default";
 

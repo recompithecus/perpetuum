@@ -12,6 +12,7 @@
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
+#include <linux/hdmi.h>
 #include <linux/i2c.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
@@ -21,6 +22,7 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/usb/typec.h>
@@ -33,6 +35,7 @@
 #include <drm/drm_edid.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_probe_helper.h>
+#include <sound/hdmi-codec.h>
 
 #include "dpu.h"
 
@@ -84,6 +87,15 @@
 #define DP_ENC0_3040				0x3040
 #define DP_ENC0_304C				0x304C
 #define DP_ENC0_3064				0x3064
+#define DP_ENC0_3088				0x3088
+#define DP_ENC0_308C				0x308C
+#define DP_ENC0_3090				0x3090
+#define DP_ENC0_3094				0x3094
+#define DP_ENC0_30A4				0x30A4
+#define DP_ENC0_30A8				0x30A8
+#define DP_ENC0_30BC				0x30BC
+#define DP_ENC0_30D8				0x30D8
+#define DP_ENC0_312C				0x312C
 #define DP_ENC0_3154				0x3154
 #define DP_ENC0_3158				0x3158
 #define DP_ENC0_315C				0x315C
@@ -98,9 +110,45 @@
 #define DP_ENC0_31EC				0x31EC
 
 /* DP ENCODER1 registers */
+#define DP_ENC1_3200				0x3200
+#define DP_ENC1_3280				0x3280
 #define DP_ENC1_3300				0x3300
+#define DP_ENC1_3304				0x3304
+#define DP_ENC1_331C				0x331C
+#define DP_ENC1_3324				0x3324
 #define DP_ENC1_3364				0x3364
 #define DP_ENC1_3368				0x3368
+#define DP_ENC1_3374				0x3374
+#define DP_ENC1_33F4				0x33F4
+
+/* DP audio / SDP bitfields */
+#define DP_ENC0_3004_SDP_RESET_SW		BIT(13)
+#define DP_ENC0_3030_VBID_AUDIO_MUTE_SW		BIT(11)
+#define DP_ENC0_3030_VBID_AUDIO_MUTE_SEL	BIT(12)
+#define DP_ENC0_3040_AUDIO_32CH_EN		BIT(12)
+#define DP_ENC0_3040_AUDIO_32CH_SEL		BIT(13)
+#define DP_ENC0_3040_AUDIO_16CH_EN		BIT(14)
+#define DP_ENC0_3040_AUDIO_16CH_SEL		BIT(15)
+#define DP_ENC0_3088_AU_EN			BIT(6)
+#define DP_ENC0_3088_AUDIO_8CH_EN		BIT(7)
+#define DP_ENC0_3088_AUDIO_8CH_SEL		BIT(8)
+#define DP_ENC0_3088_AU_GEN_EN			BIT(9)
+#define DP_ENC0_3088_AUDIO_MN_GEN_EN		BIT(12)
+#define DP_ENC0_3088_AUDIO_2CH_EN		BIT(14)
+#define DP_ENC0_3088_AUDIO_2CH_SEL		BIT(15)
+#define DP_ENC0_30BC_AUDIO_M_DIV		GENMASK(10, 8)
+
+#define DP_ENC1_3304_AU_PRTY_REGEN		BIT(8)
+#define DP_ENC1_3304_AU_CH_STS_REGEN		BIT(9)
+#define DP_ENC1_3304_SAMPLE_PRESENT_REGEN	BIT(12)
+#define DP_ENC1_331C_TDM_EN			BIT(0)
+#define DP_ENC1_331C_TDM_RST			BIT(1)
+#define DP_ENC1_331C_TDM_CH_NUM			GENMASK(6, 4)
+#define DP_ENC1_331C_TDM_DATA_BIT		GENMASK(12, 8)
+#define DP_ENC1_3324_AUDIO_SRC_MUX		GENMASK(10, 8)
+
+#define DP_SDP_TYPE_AUI				0x04
+#define DP_ENC0_SDP_AUI_HDR			(DP_ENC0_30D8 + (DP_SDP_TYPE_AUI - 1) * 8)
 
 /* DP TRANS registers */
 #define DP_TRANS_3400				0x3400
@@ -149,6 +197,8 @@
 /* PS5170 I2C address & orientation codes */
 #define PS5170_I2C_ADDR				0x28
 #define PS5170_ORIENTATION_NONE			0x80
+#define PS5170_ORIENTATION_NORMAL_USB		0xC0
+#define PS5170_ORIENTATION_FLIP_USB		0xD0
 #define PS5170_ORIENTATION_NORMAL_DP		0xA0
 #define PS5170_ORIENTATION_FLIP_DP		0xB0
 #define PS5170_ORIENTATION_NORMAL_USBDP		0xE0
@@ -172,6 +222,9 @@ struct dpu_dp {
 	struct gpio_desc *ps5170_en_gpio;
 	bool ps5170_probed;
 	bool has_ps5170;
+	bool ps5170_powered;
+	bool ps5170_aux_en;
+	u8 ps5170_mode;
 
 	u32 phy_params[6];
 	bool has_dt_phy_params;
@@ -188,6 +241,7 @@ struct dpu_dp {
 	enum typec_orientation orientation;
 	unsigned int typec_lanes;
 	bool aux_swap;
+	bool safe_mode;
 	bool dp_altmode_active;
 	bool hpd_high;
 	bool irq_hpd_pending;
@@ -198,9 +252,26 @@ struct dpu_dp {
 	u8 link_rate;
 	unsigned int link_lanes;
 	bool link_trained;
+	u16 cur_hblank;
+	u32 cur_pix_clk_khz;
 	u8 last_aux_irq;
 	u8 last_aux_phy;
 	unsigned int last_aux_wait;
+
+	/* DisplayPort audio (hdmi-codec) state */
+	struct platform_device *audio_pdev;
+	struct mutex audio_cb_lock;
+	hdmi_codec_plugged_cb plugged_cb;
+	struct device *codec_dev;
+	bool plugged_state;
+	bool audio_configured;
+	bool audio_muted;
+	u8 audio_channels;
+	u8 audio_slot_bits;
+	u8 audio_ca;
+	unsigned int audio_rate;
+	unsigned int audio_sample_width;
+	u8 audio_iec_status[5];
 };
 
 /* Direct PHY driving table when PS5170 redriver is not populated. */
@@ -393,12 +464,35 @@ static int dp_ps5170_init_regs(struct dpu_dp *dp)
 	return val == 0x20 ? 0 : -ENODEV;
 }
 
-static void dp_ps5170_configure(struct dpu_dp *dp, bool enable)
+static void dp_ps5170_power_off(struct dpu_dp *dp)
 {
+	if (!dp->has_ps5170 || !dp->ps5170_powered)
+		return;
+
+	ps5170_write_reg(dp->ps5170_adap, 0x40, PS5170_ORIENTATION_NONE);
+	ps5170_write_reg(dp->ps5170_adap, 0xa0, 0x02);
+	ps5170_write_reg(dp->ps5170_adap, 0xa1, 0x00);
+	if (dp->ps5170_en_gpio)
+		gpiod_set_value_cansleep(dp->ps5170_en_gpio, 0);
+	dp_voter_clr(&dp->ps5170_voter);
+	dp->ps5170_powered = false;
+	dp->ps5170_aux_en = false;
+	dp->ps5170_mode = PS5170_ORIENTATION_NONE;
+}
+
+static void dp_ps5170_update(struct dpu_dp *dp)
+{
+	bool want_aux = false;
+	bool need_init = false;
 	u8 mode_val;
 
 	if (!dp->ps5170_adap)
 		return;
+
+	if (dp->orientation == TYPEC_ORIENTATION_NONE) {
+		dp_ps5170_power_off(dp);
+		return;
+	}
 
 	if (!dp->ps5170_probed) {
 		dp->ps5170_probed = true;
@@ -409,6 +503,9 @@ static void dp_ps5170_configure(struct dpu_dp *dp, bool enable)
 		}
 		if (dp_ps5170_init_regs(dp) == 0) {
 			dp->has_ps5170 = true;
+			dp->ps5170_powered = true;
+			dp->ps5170_mode = PS5170_ORIENTATION_NONE;
+			dp->ps5170_aux_en = false;
 			dev_info(dp->dev, "PS5170 redriver detected at 0x%02x\n",
 				 PS5170_I2C_ADDR);
 		} else {
@@ -423,36 +520,56 @@ static void dp_ps5170_configure(struct dpu_dp *dp, bool enable)
 	if (!dp->has_ps5170)
 		return;
 
-	if (!enable) {
-		ps5170_write_reg(dp->ps5170_adap, 0x40, PS5170_ORIENTATION_NONE);
-		ps5170_write_reg(dp->ps5170_adap, 0xa0, 0x02);
-		ps5170_write_reg(dp->ps5170_adap, 0xa1, 0x00);
-		if (dp->ps5170_en_gpio)
-			gpiod_set_value_cansleep(dp->ps5170_en_gpio, 0);
-		dp_voter_clr(&dp->ps5170_voter);
-		return;
-	}
-
-	dp_voter_set(&dp->ps5170_voter);
-	if (dp->ps5170_en_gpio) {
-		gpiod_set_value_cansleep(dp->ps5170_en_gpio, 1);
-		msleep(20);
-	}
-	dp_ps5170_init_regs(dp);
-	msleep(20);
-
-	if (dp->orientation == TYPEC_ORIENTATION_REVERSE)
-		mode_val = (dp->typec_lanes == 4) ?
+	if (dp->safe_mode) {
+		mode_val = PS5170_ORIENTATION_NONE;
+	} else if (dp->dp_altmode_active && dp->typec_lanes == 4) {
+		mode_val = (dp->orientation == TYPEC_ORIENTATION_REVERSE) ?
 			   PS5170_ORIENTATION_FLIP_DP :
-			   PS5170_ORIENTATION_FLIP_USBDP;
-	else
-		mode_val = (dp->typec_lanes == 4) ?
-			   PS5170_ORIENTATION_NORMAL_DP :
+			   PS5170_ORIENTATION_NORMAL_DP;
+		want_aux = true;
+	} else if (dp->dp_altmode_active && dp->typec_lanes == 2) {
+		mode_val = (dp->orientation == TYPEC_ORIENTATION_REVERSE) ?
+			   PS5170_ORIENTATION_FLIP_USBDP :
 			   PS5170_ORIENTATION_NORMAL_USBDP;
+		want_aux = true;
+	} else {
+		mode_val = (dp->orientation == TYPEC_ORIENTATION_REVERSE) ?
+			   PS5170_ORIENTATION_FLIP_USB :
+			   PS5170_ORIENTATION_NORMAL_USB;
+	}
+
+	if (dp->ps5170_powered && dp->ps5170_mode == mode_val &&
+	    dp->ps5170_aux_en == want_aux)
+		return;
+
+	if (!dp->ps5170_powered) {
+		dp_voter_set(&dp->ps5170_voter);
+		if (dp->ps5170_en_gpio) {
+			gpiod_set_value_cansleep(dp->ps5170_en_gpio, 1);
+			msleep(20);
+		}
+		need_init = true;
+	} else if (want_aux && !dp->ps5170_aux_en) {
+		need_init = true;
+	}
+
+	if (need_init) {
+		dp_ps5170_init_regs(dp);
+		msleep(20);
+		dp->ps5170_powered = true;
+	}
 
 	ps5170_write_reg(dp->ps5170_adap, 0x40, mode_val);
-	ps5170_write_reg(dp->ps5170_adap, 0xa0, 0x00);
-	ps5170_write_reg(dp->ps5170_adap, 0xa1, 0x04);
+	if (want_aux) {
+		ps5170_write_reg(dp->ps5170_adap, 0xa0, 0x00);
+		ps5170_write_reg(dp->ps5170_adap, 0xa1, 0x04);
+	} else {
+		ps5170_write_reg(dp->ps5170_adap, 0xa0, 0x02);
+		ps5170_write_reg(dp->ps5170_adap, 0xa1, 0x00);
+	}
+
+	dp->ps5170_mode = mode_val;
+	dp->ps5170_aux_en = want_aux;
 }
 
 static void dp_tx_set_idle_pattern(struct dpu_dp *dp, bool enable)
@@ -483,6 +600,375 @@ static void dp_tx_video_mute(struct dpu_dp *dp, bool mute)
 	dp_write8_mask(dp, DP_SEC_402C, 0, BIT(4));
 	dp_write8_mask(dp, DP_SEC_402C, BIT(4), BIT(4));
 }
+
+static void dp_tx_audio_mute(struct dpu_dp *dp, bool mute)
+{
+	if (mute) {
+		dp_mask16(dp, DP_ENC0_3030,
+			  DP_ENC0_3030_VBID_AUDIO_MUTE_SW |
+			  DP_ENC0_3030_VBID_AUDIO_MUTE_SEL,
+			  DP_ENC0_3030_VBID_AUDIO_MUTE_SW |
+			  DP_ENC0_3030_VBID_AUDIO_MUTE_SEL);
+		dp_write8_mask(dp, DP_ENC0_3088, 0, DP_ENC0_3088_AU_EN);
+		dp_write8(dp, DP_ENC0_30A4, 0x00);
+	} else {
+		dp_mask16(dp, DP_ENC0_3030, 0,
+			  DP_ENC0_3030_VBID_AUDIO_MUTE_SW |
+			  DP_ENC0_3030_VBID_AUDIO_MUTE_SEL);
+		dp_write8_mask(dp, DP_ENC0_3088, DP_ENC0_3088_AU_EN,
+			       DP_ENC0_3088_AU_EN);
+		dp_write8(dp, DP_ENC0_30A4, 0x0f);
+	}
+}
+
+static void dp_tx_audio_sdp_aui(struct dpu_dp *dp, const struct dp_sdp *sdp,
+				bool enable)
+{
+	u8 hb[4];
+	unsigned int i, b;
+
+	dp_write8(dp, DP_ENC0_30A8, 0x00);
+	if (!enable || !sdp)
+		return;
+
+	for (i = 0; i < 16; i++) {
+		for (b = 0; b < 2; b++)
+			dp_write8(dp, DP_ENC1_3200 + i * 4 + b,
+				  sdp->db[i * 2 + b]);
+	}
+
+	hb[0] = sdp->sdp_header.HB0;
+	hb[1] = sdp->sdp_header.HB1;
+	hb[2] = sdp->sdp_header.HB2;
+	hb[3] = sdp->sdp_header.HB3;
+
+	for (i = 0; i < 2; i++) {
+		for (b = 0; b < 2; b++)
+			dp_write8(dp, DP_ENC0_SDP_AUI_HDR + i * 4 + b,
+				  hb[i * 2 + b]);
+	}
+
+	dp_write8_mask(dp, DP_ENC1_3280, DP_SDP_TYPE_AUI, GENMASK(4, 0));
+	dp_write8_mask(dp, DP_ENC1_3280, BIT(5), BIT(5));
+	dp_write8(dp, DP_ENC0_30A8, 0x05);
+}
+
+static void dp_tx_audio_sample_arrange(struct dpu_dp *dp, bool enable)
+{
+	u32 val;
+
+	if (!enable || !dp->cur_pix_clk_khz) {
+		dp_mask32(dp, DP_ENC1_3374, 0, BIT(12) | GENMASK(11, 0));
+		return;
+	}
+
+	/*
+	 * 0x3374[12] = enable
+	 * 0x3374[11:0] = hblank * link_rate(MHz) / pix_clk(MHz) / 4 * 0.8
+	 *              = hblank * link_rate_code * 27 * 200 / pix_clk_khz
+	 */
+	val = div_u64((u64)dp->cur_hblank * dp->link_rate * 27ULL * 200ULL,
+		      dp->cur_pix_clk_khz);
+	val = min_t(u32, val, 0xfff);
+	dp_mask32(dp, DP_ENC1_3374, BIT(12) | val, BIT(12) | GENMASK(11, 0));
+}
+
+static enum hdmi_audio_sample_frequency dp_tx_hdmi_sf(unsigned int rate)
+{
+	switch (rate) {
+	case 32000:
+		return HDMI_AUDIO_SAMPLE_FREQUENCY_32000;
+	case 44100:
+		return HDMI_AUDIO_SAMPLE_FREQUENCY_44100;
+	case 48000:
+		return HDMI_AUDIO_SAMPLE_FREQUENCY_48000;
+	case 88200:
+		return HDMI_AUDIO_SAMPLE_FREQUENCY_88200;
+	case 96000:
+		return HDMI_AUDIO_SAMPLE_FREQUENCY_96000;
+	case 176400:
+		return HDMI_AUDIO_SAMPLE_FREQUENCY_176400;
+	case 192000:
+		return HDMI_AUDIO_SAMPLE_FREQUENCY_192000;
+	default:
+		return HDMI_AUDIO_SAMPLE_FREQUENCY_STREAM;
+	}
+}
+
+static enum hdmi_audio_sample_size dp_tx_hdmi_ss(unsigned int width)
+{
+	switch (width) {
+	case 16:
+		return HDMI_AUDIO_SAMPLE_SIZE_16;
+	case 20:
+		return HDMI_AUDIO_SAMPLE_SIZE_20;
+	case 24:
+	case 32:
+		return HDMI_AUDIO_SAMPLE_SIZE_24;
+	default:
+		return HDMI_AUDIO_SAMPLE_SIZE_STREAM;
+	}
+}
+
+static void dp_tx_audio_apply_locked(struct dpu_dp *dp)
+{
+	struct hdmi_audio_infoframe frame;
+	struct dp_sdp sdp;
+	u8 ch = clamp_t(u8, dp->audio_channels, 2, 8);
+	u8 slot_bits = clamp_t(u8, dp->audio_slot_bits, 16, 32);
+
+	/* Audio Sample Packet (ASP) header: HB2 = 0, HB3 = channels - 1 */
+	dp_write8(dp, DP_ENC0_312C, 0x00);
+	dp_write8(dp, DP_ENC0_312C + 1, ch - 1);
+
+	/* Audio InfoFrame SDP (DP 1.2+) */
+	hdmi_audio_infoframe_init(&frame);
+	frame.coding_type = HDMI_AUDIO_CODING_TYPE_PCM;
+	frame.channels = ch;
+	frame.sample_frequency = dp_tx_hdmi_sf(dp->audio_rate);
+	frame.sample_size = dp_tx_hdmi_ss(dp->audio_sample_width);
+	frame.channel_allocation = dp->audio_ca;
+	if (hdmi_audio_infoframe_pack_for_dp(&frame, &sdp, 0x12) >= 0)
+		dp_tx_audio_sdp_aui(dp, &sdp, true);
+
+	/* IEC958 channel status bytes [0..4] */
+	dp_write16(dp, DP_ENC0_308C,
+		   ((u16)dp->audio_iec_status[1] << 8) | dp->audio_iec_status[0]);
+	dp_write16(dp, DP_ENC0_3090,
+		   ((u16)dp->audio_iec_status[3] << 8) | dp->audio_iec_status[2]);
+	dp_write8(dp, DP_ENC0_3094, dp->audio_iec_status[4]);
+
+	/* Select AFE TDM audio source (0x4) and enable TDM RX on MT6897 */
+	dp_mask16(dp, DP_ENC0_3088, 0, DP_ENC0_3088_AU_GEN_EN);
+	dp_mask16(dp, DP_ENC1_3324,
+		  FIELD_PREP(DP_ENC1_3324_AUDIO_SRC_MUX, 0x4),
+		  DP_ENC1_3324_AUDIO_SRC_MUX);
+	dp_mask16(dp, DP_ENC1_331C,
+		  DP_ENC1_331C_TDM_EN |
+		  FIELD_PREP(DP_ENC1_331C_TDM_DATA_BIT, slot_bits - 1),
+		  DP_ENC1_331C_TDM_EN | DP_ENC1_331C_TDM_DATA_BIT);
+	dp_write8_mask(dp, DP_ENC1_33F4, 0, BIT(0));
+
+	/* Assert audio channel count change reset while updating ch config */
+	dp_write8_mask(dp, DP_ENC1_33F4 + 1, BIT(1), BIT(1));
+
+	dp_mask16(dp, DP_ENC1_3304,
+		  DP_ENC1_3304_AU_PRTY_REGEN |
+		  DP_ENC1_3304_AU_CH_STS_REGEN |
+		  DP_ENC1_3304_SAMPLE_PRESENT_REGEN,
+		  DP_ENC1_3304_AU_PRTY_REGEN |
+		  DP_ENC1_3304_AU_CH_STS_REGEN |
+		  DP_ENC1_3304_SAMPLE_PRESENT_REGEN);
+
+	dp_mask16(dp, DP_ENC0_3088,
+		  DP_ENC0_3088_AUDIO_2CH_SEL |
+		  DP_ENC0_3088_AUDIO_8CH_SEL |
+		  DP_ENC0_3088_AUDIO_MN_GEN_EN,
+		  DP_ENC0_3088_AUDIO_2CH_SEL |
+		  DP_ENC0_3088_AUDIO_8CH_SEL |
+		  DP_ENC0_3088_AUDIO_MN_GEN_EN |
+		  DP_ENC0_3088_AUDIO_2CH_EN |
+		  DP_ENC0_3088_AUDIO_8CH_EN);
+	dp_mask16(dp, DP_ENC0_3040,
+		  DP_ENC0_3040_AUDIO_16CH_SEL |
+		  DP_ENC0_3040_AUDIO_32CH_SEL,
+		  DP_ENC0_3040_AUDIO_16CH_SEL |
+		  DP_ENC0_3040_AUDIO_32CH_SEL |
+		  DP_ENC0_3040_AUDIO_16CH_EN |
+		  DP_ENC0_3040_AUDIO_32CH_EN);
+
+	if (ch <= 2) {
+		dp_mask16(dp, DP_ENC0_3088,
+			  DP_ENC0_3088_AUDIO_2CH_EN,
+			  DP_ENC0_3088_AUDIO_2CH_EN);
+		dp_mask16(dp, DP_ENC1_331C,
+			  FIELD_PREP(DP_ENC1_331C_TDM_CH_NUM, 1),
+			  DP_ENC1_331C_TDM_CH_NUM);
+	} else {
+		dp_mask16(dp, DP_ENC0_3088,
+			  DP_ENC0_3088_AUDIO_8CH_EN,
+			  DP_ENC0_3088_AUDIO_8CH_EN);
+		dp_mask16(dp, DP_ENC1_331C,
+			  FIELD_PREP(DP_ENC1_331C_TDM_CH_NUM, ch - 1),
+			  DP_ENC1_331C_TDM_CH_NUM);
+	}
+
+	/* Reset TDM RX and SDP state machines */
+	dp_write8_mask(dp, DP_ENC1_331C, DP_ENC1_331C_TDM_RST,
+		       DP_ENC1_331C_TDM_RST);
+	dp_mask16(dp, DP_ENC0_3004, DP_ENC0_3004_SDP_RESET_SW,
+		  DP_ENC0_3004_SDP_RESET_SW);
+	udelay(5);
+	dp_write8_mask(dp, DP_ENC1_331C, 0, DP_ENC1_331C_TDM_RST);
+	dp_mask16(dp, DP_ENC0_3004, 0, DP_ENC0_3004_SDP_RESET_SW);
+
+	dp_write8_mask(dp, DP_ENC1_33F4 + 1, 0, BIT(1));
+
+	/* Enable audio sample arrange and MT6897 M-code /2 divider */
+	dp_tx_audio_sample_arrange(dp, true);
+	dp_mask16(dp, DP_ENC0_30BC,
+		  FIELD_PREP(DP_ENC0_30BC_AUDIO_M_DIV, 4),
+		  DP_ENC0_30BC_AUDIO_M_DIV);
+
+	dp_tx_audio_mute(dp, dp->audio_muted);
+}
+
+static void dp_tx_audio_stop_locked(struct dpu_dp *dp)
+{
+	dp_tx_audio_mute(dp, true);
+	dp_tx_audio_sdp_aui(dp, NULL, false);
+	dp_tx_audio_sample_arrange(dp, false);
+	dp_mask16(dp, DP_ENC1_331C, 0, DP_ENC1_331C_TDM_EN);
+}
+
+static void dp_tx_update_plugged(struct dpu_dp *dp, bool plugged)
+{
+	mutex_lock(&dp->audio_cb_lock);
+	if (dp->plugged_state != plugged) {
+		dp->plugged_state = plugged;
+		if (dp->plugged_cb && dp->codec_dev)
+			dp->plugged_cb(dp->codec_dev, plugged);
+	}
+	mutex_unlock(&dp->audio_cb_lock);
+}
+
+static bool dp_tx_sink_has_audio(struct dpu_dp *dp)
+{
+	return dp->dpu && dp->dpu->dp_connector.display_info.has_audio;
+}
+
+static u8 dp_tx_tdm_slot_bits(const struct hdmi_codec_daifmt *fmt,
+			      int sample_width)
+{
+	switch (fmt->bit_fmt) {
+	case SNDRV_PCM_FORMAT_S16_LE:
+		return 16;
+	case SNDRV_PCM_FORMAT_S20_3LE:
+		return 20;
+	case SNDRV_PCM_FORMAT_S24_3LE:
+		return 24;
+	case SNDRV_PCM_FORMAT_S24_LE:
+	case SNDRV_PCM_FORMAT_S32_LE:
+		return 32;
+	default:
+		return sample_width <= 16 ? 16 : 32;
+	}
+}
+
+static int dpu_dp_audio_startup(struct device *dev, void *data)
+{
+	/*
+	 * Userspace (PipeWire) probes every UCM PCM at startup even when no
+	 * display is connected. Allow open so the HiFi verb stays intact;
+	 * hardware programming is gated on powered && link_trained.
+	 */
+	return 0;
+}
+
+static int dpu_dp_audio_hw_params(struct device *dev, void *data,
+				  struct hdmi_codec_daifmt *daifmt,
+				  struct hdmi_codec_params *hparms)
+{
+	struct dpu_dp *dp = data;
+
+	if (!hparms || hparms->channels < 2 || hparms->channels > 8)
+		return -EINVAL;
+
+	mutex_lock(&dp->lock);
+	dp->audio_channels = hparms->channels;
+	dp->audio_rate = hparms->sample_rate;
+	dp->audio_sample_width = hparms->sample_width;
+	dp->audio_slot_bits = dp_tx_tdm_slot_bits(daifmt, hparms->sample_width);
+	dp->audio_ca = hparms->cea.channel_allocation;
+	memcpy(dp->audio_iec_status, hparms->iec.status,
+	       sizeof(dp->audio_iec_status));
+	dp->audio_configured = true;
+
+	if (dp->powered && dp->link_trained)
+		dp_tx_audio_apply_locked(dp);
+	dev_dbg(dp->dev, "DP audio hw_params: %u Hz, %u ch, %u-bit (slot %u)\n",
+		hparms->sample_rate, hparms->channels, hparms->sample_width,
+		dp->audio_slot_bits);
+	mutex_unlock(&dp->lock);
+	return 0;
+}
+
+static void dpu_dp_audio_shutdown(struct device *dev, void *data)
+{
+	struct dpu_dp *dp = data;
+
+	mutex_lock(&dp->lock);
+	dp->audio_configured = false;
+	dp->audio_muted = true;
+	if (dp->powered)
+		dp_tx_audio_stop_locked(dp);
+	mutex_unlock(&dp->lock);
+}
+
+static int dpu_dp_audio_mute_stream(struct device *dev, void *data,
+				    bool enable, int direction)
+{
+	struct dpu_dp *dp = data;
+
+	if (direction != SNDRV_PCM_STREAM_PLAYBACK)
+		return 0;
+
+	mutex_lock(&dp->lock);
+	dp->audio_muted = enable;
+	if (dp->powered && dp->link_trained)
+		dp_tx_audio_mute(dp, enable);
+	mutex_unlock(&dp->lock);
+	return 0;
+}
+
+static int dpu_dp_audio_get_eld(struct device *dev, void *data,
+				u8 *buf, size_t len)
+{
+	struct dpu_dp *dp = data;
+	size_t copy;
+	bool connected;
+
+	mutex_lock(&dp->lock);
+	connected = dp->connected;
+	mutex_unlock(&dp->lock);
+
+	if (!connected || !dp->dpu) {
+		memset(buf, 0, len);
+		return 0;
+	}
+
+	copy = min(len, sizeof(dp->dpu->dp_connector.eld));
+	mutex_lock(&dp->dpu->dp_connector.eld_mutex);
+	memcpy(buf, dp->dpu->dp_connector.eld, copy);
+	mutex_unlock(&dp->dpu->dp_connector.eld_mutex);
+	if (len > copy)
+		memset(buf + copy, 0, len - copy);
+	return 0;
+}
+
+static int dpu_dp_audio_hook_plugged_cb(struct device *dev, void *data,
+					hdmi_codec_plugged_cb fn,
+					struct device *codec_dev)
+{
+	struct dpu_dp *dp = data;
+
+	mutex_lock(&dp->audio_cb_lock);
+	dp->plugged_cb = fn;
+	dp->codec_dev = codec_dev;
+	if (dp->plugged_cb && dp->codec_dev)
+		dp->plugged_cb(dp->codec_dev, dp->plugged_state);
+	mutex_unlock(&dp->audio_cb_lock);
+	return 0;
+}
+
+static const struct hdmi_codec_ops dpu_dp_audio_ops = {
+	.audio_startup = dpu_dp_audio_startup,
+	.hw_params = dpu_dp_audio_hw_params,
+	.audio_shutdown = dpu_dp_audio_shutdown,
+	.mute_stream = dpu_dp_audio_mute_stream,
+	.get_eld = dpu_dp_audio_get_eld,
+	.hook_plugged_cb = dpu_dp_audio_hook_plugged_cb,
+};
 
 static void dp_tx_phy_init(struct dpu_dp *dp)
 {
@@ -524,7 +1010,7 @@ static int dp_tx_power_on(struct dpu_dp *dp)
 	}
 
 	dp_voter_set(&dp->vs2_voter);
-	dp_ps5170_configure(dp, true);
+	dp_ps5170_update(dp);
 
 	dp_tx_set_idle_pattern(dp, true);
 
@@ -596,6 +1082,7 @@ static void dp_tx_power_off(struct dpu_dp *dp)
 	mutex_unlock(&dp->aux_lock);
 
 	dp_write8_mask(dp, DP_TRANS_3414, BIT(0), BIT(0) | BIT(1));
+	dp_tx_audio_stop_locked(dp);
 	dp_tx_video_mute(dp, true);
 	dp_tx_set_idle_pattern(dp, true);
 
@@ -609,7 +1096,7 @@ static void dp_tx_power_off(struct dpu_dp *dp)
 	dp_write16(dp, DP_PHY_1040, 0x0);
 	dp_write16(dp, DP_PHY_0038, 0x555);
 
-	dp_ps5170_configure(dp, false);
+	dp_ps5170_update(dp);
 	dp_voter_clr(&dp->vs2_voter);
 	pm_runtime_put_sync(dp->dev);
 
@@ -1202,11 +1689,33 @@ trained:
 	dp_mask16(dp, DP_ENC0_3040, sdp_dc_init, 0x0fff);
 	dp_mask16(dp, DP_ENC1_3364, sdp_dc_hblank, 0x0fff);
 
+	dp->cur_hblank = mode->htotal - mode->hdisplay;
+	dp->cur_pix_clk_khz = mode->clock;
+
+	if (dp->audio_configured)
+		dp_tx_audio_apply_locked(dp);
+	else
+		dp_tx_audio_mute(dp, true);
+
 	/* Keep video muted until DP_INTF0 is streaming */
 	dp_tx_video_mute(dp, true);
 
 	mutex_unlock(&dp->lock);
+
+	dp_tx_update_plugged(dp, dp_tx_sink_has_audio(dp));
 	return 0;
+}
+
+void dpu_dp_edid_updated(struct dpu_dp *dp)
+{
+	bool active;
+
+	mutex_lock(&dp->lock);
+	active = dp->powered && dp->link_trained;
+	mutex_unlock(&dp->lock);
+
+	if (active)
+		dp_tx_update_plugged(dp, dp_tx_sink_has_audio(dp));
 }
 
 void dpu_dp_unmute(struct dpu_dp *dp)
@@ -1223,11 +1732,14 @@ void dpu_dp_disable(struct dpu_dp *dp)
 {
 	mutex_lock(&dp->lock);
 	if (dp->powered) {
+		dp_tx_audio_stop_locked(dp);
 		dp_tx_video_mute(dp, true);
 		dp_tx_set_idle_pattern(dp, true);
 		dp->link_trained = false;
 	}
 	mutex_unlock(&dp->lock);
+
+	dp_tx_update_plugged(dp, false);
 }
 
 bool dpu_dp_is_connected(struct dpu_dp *dp)
@@ -1294,7 +1806,7 @@ const struct drm_edid *dpu_dp_read_edid(struct dpu_dp *dp,
 static void dp_hpd_work(struct work_struct *work)
 {
 	struct dpu_dp *dp = container_of(work, struct dpu_dp, hpd_work);
-	bool want_conn, changed = false;
+	bool want_conn, changed = false, disconnected = false;
 	bool check_irq_hpd = false;
 
 	mutex_lock(&dp->lock);
@@ -1351,9 +1863,13 @@ static void dp_hpd_work(struct work_struct *work)
 		dev_info(dp->dev, "DP sink disconnected\n");
 		dp->connected = false;
 		dp_tx_power_off(dp);
+		disconnected = true;
 		changed = true;
 	}
 	mutex_unlock(&dp->lock);
+
+	if (disconnected)
+		dp_tx_update_plugged(dp, false);
 
 	if (check_irq_hpd && dp->connected && dp->powered) {
 		u8 status[DP_LINK_STATUS_SIZE];
@@ -1392,6 +1908,7 @@ static int dp_typec_switch_set(struct typec_switch_dev *sw,
 	switch (orientation) {
 	case TYPEC_ORIENTATION_NORMAL:
 		uds_update_bits(dp, UDS_V2_ORIENTATION_FLIP, 0);
+		dp->safe_mode = false;
 		dp->aux_swap = true;
 		if (dp->powered)
 			dp_tx_set_aux_swap(dp, true);
@@ -1399,6 +1916,7 @@ static int dp_typec_switch_set(struct typec_switch_dev *sw,
 	case TYPEC_ORIENTATION_REVERSE:
 		uds_update_bits(dp, UDS_V2_ORIENTATION_FLIP,
 				UDS_V2_ORIENTATION_FLIP);
+		dp->safe_mode = false;
 		dp->aux_swap = false;
 		if (dp->powered)
 			dp_tx_set_aux_swap(dp, false);
@@ -1406,12 +1924,15 @@ static int dp_typec_switch_set(struct typec_switch_dev *sw,
 	case TYPEC_ORIENTATION_NONE:
 	default:
 		uds_update_bits(dp, UDS_V2_DP_4LANE, 0);
+		dp->safe_mode = false;
 		dp->dp_altmode_active = false;
 		dp->hpd_high = false;
 		dp->typec_lanes = 0;
 		schedule_work(&dp->hpd_work);
 		break;
 	}
+
+	dp_ps5170_update(dp);
 
 	dev_info(dp->dev, "Type-C orientation=%d aux_swap=%d\n",
 		 orientation, dp->aux_swap);
@@ -1431,14 +1952,17 @@ static int dp_typec_mux_set(struct typec_mux_dev *mux,
 	    state->mode == TYPEC_STATE_USB ||
 	    !state->alt || state->alt->svid != USB_TYPEC_DP_SID || !data) {
 		uds_update_bits(dp, UDS_V2_DP_4LANE, 0);
+		dp->safe_mode = (state->mode == TYPEC_STATE_SAFE);
 		dp->dp_altmode_active = false;
 		dp->hpd_high = false;
 		dp->typec_lanes = 0;
+		dp_ps5170_update(dp);
 		schedule_work(&dp->hpd_work);
 		mutex_unlock(&dp->lock);
 		return 0;
 	}
 
+	dp->safe_mode = false;
 	switch (state->mode) {
 	case TYPEC_DP_STATE_C:
 	case TYPEC_DP_STATE_E:
@@ -1458,6 +1982,8 @@ static int dp_typec_mux_set(struct typec_mux_dev *mux,
 	dp->hpd_high = !!(data->status & DP_STATUS_HPD_STATE);
 	if (data->status & DP_STATUS_IRQ_HPD)
 		dp->irq_hpd_pending = true;
+
+	dp_ps5170_update(dp);
 
 	dev_info(dp->dev, "DP Alt Mode: mode=%lu conf=0x%x status=0x%x lanes=%u hpd=%d\n",
 		 state->mode, data->conf, data->status, dp->typec_lanes, dp->hpd_high);
@@ -1499,6 +2025,13 @@ static int dpu_dp_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct typec_switch_desc sw_desc = {};
 	struct typec_mux_desc mux_desc = {};
+	struct hdmi_codec_pdata codec_data = {
+		.ops = &dpu_dp_audio_ops,
+		.max_i2s_channels = 8,
+		.i2s = 1,
+		.no_i2s_capture = 1,
+		.no_capture_mute = 1,
+	};
 	struct resource *uds_res;
 	struct device_node *i2c_np;
 	struct dpu_dp *dp;
@@ -1509,8 +2042,10 @@ static int dpu_dp_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	dp->dev = dev;
+	dp->audio_muted = true;
 	mutex_init(&dp->lock);
 	mutex_init(&dp->aux_lock);
+	mutex_init(&dp->audio_cb_lock);
 	INIT_WORK(&dp->hpd_work, dp_hpd_work);
 
 	dp->regs = devm_platform_ioremap_resource_byname(pdev, "dp-tx");
@@ -1584,10 +2119,24 @@ static int dpu_dp_probe(struct platform_device *pdev)
 		goto err_sw;
 	}
 
+	codec_data.data = dp;
+	dp->audio_pdev = platform_device_register_data(dev,
+						       HDMI_CODEC_DRV_NAME,
+						       PLATFORM_DEVID_AUTO,
+						       &codec_data,
+						       sizeof(codec_data));
+	if (IS_ERR(dp->audio_pdev)) {
+		ret = dev_err_probe(dev, PTR_ERR(dp->audio_pdev),
+				    "failed to register hdmi-audio-codec\n");
+		goto err_mux;
+	}
+
 	platform_set_drvdata(pdev, dp);
 	dev_info(dev, "MT6897 DP TX ready\n");
 	return 0;
 
+err_mux:
+	typec_mux_unregister(dp->mux);
 err_sw:
 	typec_switch_unregister(dp->sw);
 err_pm:
@@ -1604,9 +2153,12 @@ static void dpu_dp_remove(struct platform_device *pdev)
 	typec_mux_unregister(dp->mux);
 	typec_switch_unregister(dp->sw);
 	cancel_work_sync(&dp->hpd_work);
+	dp_tx_update_plugged(dp, false);
+	platform_device_unregister(dp->audio_pdev);
 
 	mutex_lock(&dp->lock);
 	dp_tx_power_off(dp);
+	dp_ps5170_power_off(dp);
 	mutex_unlock(&dp->lock);
 
 	pm_runtime_disable(dp->dev);
@@ -1615,6 +2167,38 @@ static void dpu_dp_remove(struct platform_device *pdev)
 	if (dp->ps5170_adap)
 		i2c_put_adapter(dp->ps5170_adap);
 }
+
+static int dpu_dp_suspend(struct device *dev)
+{
+	struct dpu_dp *dp = dev_get_drvdata(dev);
+
+	mutex_lock(&dp->lock);
+	if (!dp->powered)
+		dp_ps5170_power_off(dp);
+	mutex_unlock(&dp->lock);
+	return 0;
+}
+
+static int dpu_dp_resume(struct device *dev)
+{
+	struct dpu_dp *dp = dev_get_drvdata(dev);
+
+	mutex_lock(&dp->lock);
+	if (dp->orientation == TYPEC_ORIENTATION_REVERSE)
+		uds_update_bits(dp, UDS_V2_ORIENTATION_FLIP,
+				UDS_V2_ORIENTATION_FLIP);
+	else if (dp->orientation == TYPEC_ORIENTATION_NORMAL)
+		uds_update_bits(dp, UDS_V2_ORIENTATION_FLIP, 0);
+
+	uds_update_bits(dp, UDS_V2_DP_4LANE,
+			(dp->dp_altmode_active && dp->typec_lanes == 4) ?
+			UDS_V2_DP_4LANE : 0);
+	dp_ps5170_update(dp);
+	mutex_unlock(&dp->lock);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(dpu_dp_pm_ops, dpu_dp_suspend, dpu_dp_resume);
 
 static const struct of_device_id dpu_dp_of_match[] = {
 	{ .compatible = "mediatek,mt6897-dp-tx" },
@@ -1627,6 +2211,7 @@ struct platform_driver dpu_dp_platform_driver = {
 	.remove = dpu_dp_remove,
 	.driver = {
 		.name = "mediatek-dpu-dp",
+		.pm = pm_sleep_ptr(&dpu_dp_pm_ops),
 		.of_match_table = dpu_dp_of_match,
 	},
 };

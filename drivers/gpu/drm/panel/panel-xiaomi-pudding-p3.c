@@ -14,16 +14,20 @@
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
+#include <linux/kernel.h>
+#include <linux/minmax.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/regulator/consumer.h>
+#include <linux/string.h>
 
 #include <drm/display/drm_dsc.h>
 #include <drm/display/drm_dsc_helper.h>
 #include <drm/drm_connector.h>
+#include <drm/drm_edid.h>
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_panel.h>
-#include <drm/drm_probe_helper.h>
 
 #include <video/mipi_display.h>
 
@@ -32,8 +36,41 @@
 /* Near the vendor's power-on level, and the same in either byte order. */
 #define PUDDING_P3_BRIGHTNESS_DEFAULT	0x0404
 
+/*
+ * Always-on display, set by the compositor while its lock screen shows the
+ * always-on picture. Blanking then sends the vendor's Video Hybrid Mode
+ * sticky-still command so the panel latches the incoming video frame into
+ * its internal GRAM and keeps self-refreshing it (stepping down via its
+ * init tables to 1 Hz) after the host stops the video stream and powers
+ * the DSI link down. A minute-tick unblank exits sticky-still before video
+ * resumes so the panel scans the new frame, while keeping touch followers
+ * suppressed in their screen-off state; blanking again latches the updated
+ * frame back into GRAM. Clearing ambient ends the always-on session (at
+ * once on a lit panel, or at the next wake) and wakes followers. Backlight
+ * blanking writes are ignored while entering or holding ambient mode so
+ * the faded AOD brightness stays undisturbed.
+ */
+static bool ambient;
+static int pudding_p3_set_ambient(const char *val, const struct kernel_param *kp);
+static const struct kernel_param_ops pudding_p3_ambient_ops = {
+	.set = pudding_p3_set_ambient,
+	.get = param_get_bool,
+};
+module_param_cb(ambient, &pudding_p3_ambient_ops, &ambient, 0644);
+MODULE_PARM_DESC(ambient, "Blank into self-refresh, keeping the last frame lit");
+
+/*
+ * Sticky-still takes effect at a frame boundary and copies the incoming
+ * video frame into DDIC GRAM: keep frames streaming this long before the
+ * encoder stops (150 ms covers 4+ frames even when VRR/AVR is at 30 Hz).
+ */
+static uint idle_settle_ms = 150;
+module_param(idle_settle_ms, uint, 0644);
+MODULE_PARM_DESC(idle_settle_ms, "Frames kept coming after sticky-still on, in ms");
+
 struct pudding_p3 {
 	struct drm_panel panel;
+	const struct drm_edid *drm_edid;
 	struct mipi_dsi_device *dsi;
 	struct drm_dsc_config dsc;
 	struct gpio_desc *reset_gpio;
@@ -41,10 +78,17 @@ struct pudding_p3 {
 	struct regulator *vddio;
 	struct regulator *vddd;
 	struct regulator *vci;
+	/* Guards the state below against the ambient parameter and backlight. */
+	struct mutex lock;
+	/* Kept powered across blank; lit; AOD session; DDIC in sticky-still; shutdown. */
+	bool retained, enabled, idle, still, shutting_down;
 	/* The DCS read the debugfs "dcs" file makes. */
 	u8 dcs_reg;
 	u8 dcs_count;
 };
+
+/* The one panel, for the ambient parameter. */
+static struct pudding_p3 *pudding_p3_panel;
 
 static inline struct pudding_p3 *to_pudding_p3(struct drm_panel *panel)
 {
@@ -430,6 +474,30 @@ static const u8 pudding_p3_leave[] = {
 	2, 0xba, 0x00,
 };
 
+/*
+ * Vendor Video Hybrid Mode (VHM) sticky-still commands from
+ * qcom,mdss_dsi_p3_42_02_0a_mp_dsc_vhm_pmic_b. The 0xa9 batch writes:
+ *   - CMD1 0x18[0]:        0x01 enable GRAM self-refresh / 0x00 live video
+ *   - CMD2 P0 0xd1[6e..6f]: 0x3f 0xf0 still / 0xff 0xff live
+ *   - CMD2 P0 0xbe[02]:     0x60 still / 0x47 live
+ *   - CMD1 0x44[69]:        0x02 still / 0x00 live
+ */
+static const u8 pudding_p3_sticky_still_en[] = {
+	0xa9,
+	0x01, 0x00, 0x18, 0x00, 0x00, 0x01,
+	0x02, 0x00, 0xd1, 0x6e, 0x6f, 0x3f, 0xf0,
+	0x02, 0x00, 0xbe, 0x02, 0x02, 0x60,
+	0x01, 0x00, 0x44, 0x69, 0x69, 0x02,
+};
+
+static const u8 pudding_p3_sticky_still_disable[] = {
+	0xa9,
+	0x01, 0x00, 0x18, 0x00, 0x00, 0x00,
+	0x02, 0x00, 0xd1, 0x6e, 0x6f, 0xff, 0xff,
+	0x02, 0x00, 0xbe, 0x02, 0x02, 0x47,
+	0x01, 0x00, 0x44, 0x69, 0x69, 0x00,
+};
+
 static void pudding_p3_send(struct mipi_dsi_multi_context *dsi_ctx,
 			    const u8 *table, size_t size)
 {
@@ -437,6 +505,57 @@ static void pudding_p3_send(struct mipi_dsi_multi_context *dsi_ctx,
 
 	for (i = 0; i < size; i += 1 + table[i])
 		mipi_dsi_dcs_write_buffer_multi(dsi_ctx, &table[i + 1], table[i]);
+}
+
+static int pudding_p3_sticky_still(struct pudding_p3 *ctx, bool enable)
+{
+	const u8 *cmd = enable ? pudding_p3_sticky_still_en :
+				 pudding_p3_sticky_still_disable;
+	size_t len = enable ? sizeof(pudding_p3_sticky_still_en) :
+			      sizeof(pudding_p3_sticky_still_disable);
+	ssize_t ret;
+
+	ret = mipi_dsi_dcs_write_buffer(ctx->dsi, cmd, len);
+	return ret < 0 ? ret : 0;
+}
+
+static int pudding_p3_set_ambient(const char *val, const struct kernel_param *kp)
+{
+	struct pudding_p3 *ctx = READ_ONCE(pudding_p3_panel);
+	bool on;
+	int ret;
+
+	ret = kstrtobool(val, &on);
+	if (ret)
+		return ret;
+	WRITE_ONCE(ambient, on);
+	if (on || !ctx)
+		return 0;
+
+	mutex_lock(&ctx->lock);
+	if (ctx->enabled && ctx->idle) {
+		if (ctx->still) {
+			ret = pudding_p3_sticky_still(ctx, false);
+			if (ret < 0)
+				dev_err(&ctx->dsi->dev, "failed to leave sticky-still: %d\n",
+					ret);
+			else
+				ctx->still = false;
+		}
+		ctx->idle = false;
+		if (!ret && ctx->panel.backlight &&
+		    !backlight_is_blank(ctx->panel.backlight)) {
+			u16 level = clamp_t(int, ctx->panel.backlight->props.brightness,
+					    0, PUDDING_P3_BRIGHTNESS_MAX);
+
+			ret = mipi_dsi_dcs_set_display_brightness_large(ctx->dsi, level);
+		}
+	}
+	mutex_unlock(&ctx->lock);
+
+	/* Lit in normal mode, or dark: touch goes back to its own state. */
+	drm_panel_wake_followers(&ctx->panel);
+	return ret;
 }
 
 static int pudding_p3_power_on(struct pudding_p3 *ctx)
@@ -530,9 +649,40 @@ static int pudding_p3_prepare(struct drm_panel *panel)
 	u8 mode;
 	int ret;
 
+	mutex_lock(&ctx->lock);
+	if (ctx->retained) {
+		if (ctx->still) {
+			/*
+			 * Exit sticky-still in low-power mode before the
+			 * encoder starts video, matching the vendor's VHM
+			 * wake sequence so the very first frame is scanned
+			 * live (including single-frame AOD minute ticks).
+			 */
+			ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+			ret = pudding_p3_sticky_still(ctx, false);
+			ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+			if (ret < 0) {
+				dev_warn(dev, "retained panel did not leave still (%d); restarting\n",
+					 ret);
+				ctx->retained = false;
+				ctx->idle = false;
+				ctx->still = false;
+				pudding_p3_power_off(ctx);
+				goto cold;
+			}
+			ctx->still = false;
+		}
+		/* Only a redraw of the always-on picture: touch stays off. */
+		panel->followers_suppressed = ctx->idle && READ_ONCE(ambient);
+		mutex_unlock(&ctx->lock);
+		return 0;
+	}
+
+cold:
+	panel->followers_suppressed = false;
 	ret = pudding_p3_power_on(ctx);
 	if (ret)
-		return ret;
+		goto unlock;
 
 	/* The vendor sends the power-on sequence in low-power mode. */
 	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
@@ -562,18 +712,102 @@ static int pudding_p3_prepare(struct drm_panel *panel)
 		dev_info(dev, "power mode 0x%02x\n", mode);
 
 	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	ctx->idle = false;
+	ctx->still = false;
+	mutex_unlock(&ctx->lock);
 	return 0;
 
 err:
 	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 	pudding_p3_power_off(ctx);
+unlock:
+	mutex_unlock(&ctx->lock);
 	return ret;
+}
+
+static int pudding_p3_enable(struct drm_panel *panel)
+{
+	struct pudding_p3 *ctx = to_pudding_p3(panel);
+
+	mutex_lock(&ctx->lock);
+	/* While ambient stays set the host only woke to redraw AOD. */
+	if (ctx->retained) {
+		ctx->retained = false;
+		if (ctx->idle && !READ_ONCE(ambient))
+			ctx->idle = false;
+	}
+	ctx->enabled = true;
+	panel->followers_suppressed = ctx->idle && READ_ONCE(ambient);
+	mutex_unlock(&ctx->lock);
+	return 0;
+}
+
+static int pudding_p3_disable(struct drm_panel *panel)
+{
+	struct pudding_p3 *ctx = to_pudding_p3(panel);
+	bool entering;
+	int ret;
+
+	mutex_lock(&ctx->lock);
+	ctx->enabled = false;
+	/* Shutting down turns the panel off. */
+	if (!READ_ONCE(ambient) || ctx->shutting_down ||
+	    system_state > SYSTEM_RUNNING) {
+		ctx->retained = false;
+		ctx->idle = false;
+		if (ctx->still) {
+			/* Vendor pre-off: clear sticky-still and let a frame pass. */
+			ret = pudding_p3_sticky_still(ctx, false);
+			if (ret < 0)
+				dev_warn(&ctx->dsi->dev, "failed to clear still before off: %d\n",
+					 ret);
+			ctx->still = false;
+			usleep_range(8000, 9000);
+		}
+		goto unlock;
+	}
+
+	entering = !ctx->idle;
+	if (!ctx->still) {
+		/* Sent in high-speed mode while video is streaming. */
+		ret = pudding_p3_sticky_still(ctx, true);
+		if (ret < 0) {
+			dev_err(&ctx->dsi->dev, "failed to enter sticky-still: %d\n", ret);
+			ctx->retained = false;
+			ctx->idle = false;
+			goto unlock;
+		}
+		ctx->still = true;
+	}
+	ctx->idle = true;
+	ctx->retained = true;
+	/*
+	 * The encoder stops the video only after this returns; keep frames
+	 * streaming long enough for the DDIC to latch the current picture
+	 * into GRAM, both on initial entry and on each minute redraw.
+	 */
+	msleep(READ_ONCE(idle_settle_ms));
+	if (entering)
+		dev_info(&ctx->dsi->dev, "blank into self-refresh at 0x%04x\n",
+			 ctx->panel.backlight ? ctx->panel.backlight->props.brightness : 0);
+unlock:
+	mutex_unlock(&ctx->lock);
+	return 0;
 }
 
 static int pudding_p3_unprepare(struct drm_panel *panel)
 {
 	struct pudding_p3 *ctx = to_pudding_p3(panel);
 	int ret;
+
+	mutex_lock(&ctx->lock);
+	if (ctx->retained) {
+		mutex_unlock(&ctx->lock);
+		return 0;
+	}
+	ctx->idle = false;
+	ctx->still = false;
+	mutex_unlock(&ctx->lock);
 
 	/* The vendor sends the power-off sequence in high-speed mode. */
 	ret = pudding_p3_off(ctx);
@@ -584,56 +818,172 @@ static int pudding_p3_unprepare(struct drm_panel *panel)
 	return 0;
 }
 
+#define PUDDING_P3_HACTIVE	1220
+#define PUDDING_P3_HFP		62
+#define PUDDING_P3_HSW		16
+#define PUDDING_P3_HBP		80
+#define PUDDING_P3_HTOTAL	(PUDDING_P3_HACTIVE + PUDDING_P3_HFP + \
+				 PUDDING_P3_HSW + PUDDING_P3_HBP) /* 1378 */
+
+#define PUDDING_P3_VACTIVE	2656
+#define PUDDING_P3_VFP_120	53
+#define PUDDING_P3_VSW		2
+#define PUDDING_P3_VBP		25
+#define PUDDING_P3_VTOTAL_120	(PUDDING_P3_VACTIVE + PUDDING_P3_VFP_120 + \
+				 PUDDING_P3_VSW + PUDDING_P3_VBP) /* 2736 */
+
+#define PUDDING_P3_CLOCK_KHZ	(PUDDING_P3_HTOTAL * PUDDING_P3_VTOTAL_120 * 120 / 1000)
+#define PUDDING_P3_WIDTH_MM	67
+#define PUDDING_P3_HEIGHT_MM	147
+#define PUDDING_P3_VRR_MIN_HZ	30
+#define PUDDING_P3_VRR_MAX_HZ	120
+
+#define PUDDING_P3_MODE(vfp_lines, mode_type) { \
+	.clock = PUDDING_P3_CLOCK_KHZ, \
+	.hdisplay = PUDDING_P3_HACTIVE, \
+	.hsync_start = PUDDING_P3_HACTIVE + PUDDING_P3_HFP, \
+	.hsync_end = PUDDING_P3_HACTIVE + PUDDING_P3_HFP + PUDDING_P3_HSW, \
+	.htotal = PUDDING_P3_HTOTAL, \
+	.vdisplay = PUDDING_P3_VACTIVE, \
+	.vsync_start = PUDDING_P3_VACTIVE + (vfp_lines), \
+	.vsync_end = PUDDING_P3_VACTIVE + (vfp_lines) + PUDDING_P3_VSW, \
+	.vtotal = PUDDING_P3_VACTIVE + (vfp_lines) + PUDDING_P3_VSW + PUDDING_P3_VBP, \
+	.width_mm = PUDDING_P3_WIDTH_MM, \
+	.height_mm = PUDDING_P3_HEIGHT_MM, \
+	.type = (mode_type), \
+}
+
 /*
- * The refresh rate the panel offers, 120 or 60 Hz. The vendor reaches rates
- * below 120 Hz by stretching the vertical front porch at the same pixel
- * clock (its 90 Hz timing does exactly that); 60 Hz here doubles the vertical
- * total the same way. The connector reads it at its next probe, so a
- * compositor that restarts after a write gets the new mode.
+ * Lower refresh rates keep the vendor's 120 Hz horizontal timings and pixel
+ * clock and stretch the vertical front porch so the DSI host can retime the
+ * video stream between frames without a modeset and DPU HW AVR can step down
+ * to 30 Hz when idle.
  */
-static unsigned int refresh = 120;
-module_param(refresh, uint, 0644);
-MODULE_PARM_DESC(refresh, "Refresh rate in Hz: 120 (default) or 60");
-
-#define PUDDING_P3_VTOTAL_120 (2656 + 53 + 2 + 25)
-
-/* The vendor's first timing: 120 Hz, DC dimming. */
-static const struct drm_display_mode pudding_p3_mode = {
-	.clock = (1220 + 62 + 16 + 80) * PUDDING_P3_VTOTAL_120 * 120 / 1000,
-	.hdisplay = 1220,
-	.hsync_start = 1220 + 62,
-	.hsync_end = 1220 + 62 + 16,
-	.htotal = 1220 + 62 + 16 + 80,
-	.vdisplay = 2656,
-	.vsync_start = 2656 + 53,
-	.vsync_end = 2656 + 53 + 2,
-	.vtotal = PUDDING_P3_VTOTAL_120,
-	.width_mm = 67,
-	.height_mm = 147,
-	.type = DRM_MODE_TYPE_DRIVER,
+static const struct drm_display_mode pudding_p3_modes[] = {
+	/* 120 Hz: vtotal = 2736 (1x) */
+	PUDDING_P3_MODE(53, DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED),
+	/* 60 Hz: vtotal = 5472 (2x) */
+	PUDDING_P3_MODE(2789, DRM_MODE_TYPE_DRIVER),
+	/* 48 Hz: vtotal = 6840 (2.5x, 2:2 cadence for 24 fps content) */
+	PUDDING_P3_MODE(4157, DRM_MODE_TYPE_DRIVER),
+	/* 30 Hz: vtotal = 10944 (4x, matches stock QSync floor) */
+	PUDDING_P3_MODE(8261, DRM_MODE_TYPE_DRIVER),
 };
 
-/* The same timing at 60 Hz: twice the lines, the extra ones in the porch. */
-static const struct drm_display_mode pudding_p3_mode_60 = {
-	.clock = (1220 + 62 + 16 + 80) * PUDDING_P3_VTOTAL_120 * 120 / 1000,
-	.hdisplay = 1220,
-	.hsync_start = 1220 + 62,
-	.hsync_end = 1220 + 62 + 16,
-	.htotal = 1220 + 62 + 16 + 80,
-	.vdisplay = 2656,
-	.vsync_start = 2 * PUDDING_P3_VTOTAL_120 - 2 - 25,
-	.vsync_end = 2 * PUDDING_P3_VTOTAL_120 - 25,
-	.vtotal = 2 * PUDDING_P3_VTOTAL_120,
-	.width_mm = 67,
-	.height_mm = 147,
-	.type = DRM_MODE_TYPE_DRIVER,
-};
+static void pudding_p3_free_edid(void *data)
+{
+	drm_edid_free(data);
+}
+
+static const struct drm_edid *pudding_p3_build_edid(void)
+{
+	static const char name[] = "P3-pudding\n  ";
+	u8 raw[EDID_LENGTH] = { 0 };
+	unsigned int i;
+	u8 sum = 0;
+
+	/* Standard EDID 1.4 header */
+	raw[1] = 0xff;
+	raw[2] = 0xff;
+	raw[3] = 0xff;
+	raw[4] = 0xff;
+	raw[5] = 0xff;
+	raw[6] = 0xff;
+
+	/* Manufacturer "XMI" ((24 << 10) | (13 << 5) | 9 = 0x61a9) */
+	raw[8] = 0x61;
+	raw[9] = 0xa9;
+	raw[10] = 0x01;
+	raw[11] = 0x00;
+	raw[17] = 36; /* 1990 + 36 = 2026 */
+	raw[18] = 1;  /* EDID 1.4 */
+	raw[19] = 4;
+
+	/*
+	 * Digital 10-bpc display, physical size in cm, gamma 2.2, preferred
+	 * timing and continuous frequency. Leave chromaticity bytes 25..34
+	 * zero so userspace preserves its default color calibration.
+	 */
+	raw[20] = DRM_EDID_INPUT_DIGITAL | DRM_EDID_DIGITAL_DEPTH_10;
+	raw[21] = DIV_ROUND_CLOSEST(PUDDING_P3_WIDTH_MM, 10);
+	raw[22] = DIV_ROUND_CLOSEST(PUDDING_P3_HEIGHT_MM, 10);
+	raw[23] = 120;
+	raw[24] = DRM_EDID_FEATURE_PREFERRED_TIMING |
+		  DRM_EDID_FEATURE_CONTINUOUS_FREQ;
+
+	/* Unused Standard Timings entries */
+	memset(&raw[38], 0x01, 16);
+
+	/* Descriptor 0: Display Range Limits (0xFD), range limits only */
+	raw[57] = EDID_DETAIL_MONITOR_RANGE;
+	raw[59] = PUDDING_P3_VRR_MIN_HZ;
+	raw[60] = PUDDING_P3_VRR_MAX_HZ;
+	raw[61] = 30;
+	raw[62] = 255;
+	raw[63] = 255;
+	raw[64] = DRM_EDID_RANGE_LIMITS_ONLY_FLAG;
+	raw[65] = 0x0a;
+	memset(&raw[66], ' ', 6);
+
+	/* Descriptor 1: Display Product Name (0xFC) */
+	raw[75] = EDID_DETAIL_MONITOR_NAME;
+	BUILD_BUG_ON(sizeof(name) - 1 != 13);
+	memcpy(&raw[77], name, 13);
+
+	/* Descriptors 2 & 3: Dummy descriptors (0x10) */
+	raw[93] = 0x10;
+	raw[111] = 0x10;
+
+	for (i = 0; i < EDID_LENGTH - 1; i++)
+		sum += raw[i];
+	raw[EDID_LENGTH - 1] = (u8)(256 - sum);
+
+	return drm_edid_alloc(raw, sizeof(raw));
+}
 
 static int pudding_p3_get_modes(struct drm_panel *panel,
 				struct drm_connector *connector)
 {
-	return drm_connector_helper_get_modes_fixed(connector,
-		refresh == 60 ? &pudding_p3_mode_60 : &pudding_p3_mode);
+	struct pudding_p3 *ctx = to_pudding_p3(panel);
+	struct drm_display_mode *mode;
+	unsigned int i;
+	int count = 0;
+
+	if (ctx->drm_edid)
+		drm_edid_connector_update(connector, ctx->drm_edid);
+
+	for (i = 0; i < ARRAY_SIZE(pudding_p3_modes); i++) {
+		mode = drm_mode_duplicate(connector->dev, &pudding_p3_modes[i]);
+		if (!mode)
+			return -ENOMEM;
+
+		drm_mode_set_name(mode);
+		drm_mode_probed_add(connector, mode);
+		count++;
+	}
+
+	connector->display_info.width_mm = PUDDING_P3_WIDTH_MM;
+	connector->display_info.height_mm = PUDDING_P3_HEIGHT_MM;
+	connector->display_info.bpc = 10;
+	connector->display_info.monitor_range.min_vfreq = PUDDING_P3_VRR_MIN_HZ;
+	connector->display_info.monitor_range.max_vfreq = PUDDING_P3_VRR_MAX_HZ;
+	drm_connector_set_vrr_capable_property(connector, true);
+
+	return count;
+}
+
+/* The link's new vertical porches are the switch; the panel needs no DCS. */
+static int pudding_p3_set_refresh(struct drm_panel *panel,
+				  const struct drm_display_mode *mode)
+{
+	return 0;
+}
+
+static bool pudding_p3_can_set_refresh(struct drm_panel *panel,
+				       const struct drm_display_mode *old_mode,
+				       const struct drm_display_mode *new_mode)
+{
+	return true;
 }
 
 /*
@@ -723,18 +1073,41 @@ static void pudding_p3_debugfs_init(struct drm_panel *panel, struct dentry *root
 
 static const struct drm_panel_funcs pudding_p3_panel_funcs = {
 	.prepare = pudding_p3_prepare,
+	.enable = pudding_p3_enable,
+	.disable = pudding_p3_disable,
 	.unprepare = pudding_p3_unprepare,
 	.get_modes = pudding_p3_get_modes,
+	.set_refresh = pudding_p3_set_refresh,
+	.can_set_refresh = pudding_p3_can_set_refresh,
 	.debugfs_init = pudding_p3_debugfs_init,
 };
 
 static int pudding_p3_bl_update_status(struct backlight_device *bl)
 {
 	struct mipi_dsi_device *dsi = bl_get_data(bl);
+	struct pudding_p3 *ctx = mipi_dsi_get_drvdata(dsi);
 	u16 brightness = backlight_get_brightness(bl);
+	int ret;
+
+	/* The link is down while the panel is off; enabling it sends this. */
+	if (!ctx->panel.prepared)
+		return 0;
+
+	/*
+	 * Keep the faded AOD brightness undisturbed while entering or holding
+	 * ambient mode; leaving ambient mode restores the backlight's level.
+	 */
+	mutex_lock(&ctx->lock);
+	if (!ctx->enabled || ctx->idle ||
+	    (READ_ONCE(ambient) && backlight_is_blank(bl))) {
+		mutex_unlock(&ctx->lock);
+		return 0;
+	}
 
 	/* Sent in high-speed mode, big-endian, as the vendor does. */
-	return mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
+	ret = mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
+	mutex_unlock(&ctx->lock);
+	return ret;
 }
 
 static const struct backlight_ops pudding_p3_bl_ops = {
@@ -788,6 +1161,10 @@ static int pudding_p3_probe(struct mipi_dsi_device *dsi)
 		return dev_err_probe(dev, PTR_ERR(ctx->pmic_reset_gpio),
 				     "failed to get pmic-reset-gpios\n");
 
+	ret = devm_mutex_init(dev, &ctx->lock);
+	if (ret)
+		return ret;
+
 	ctx->dsi = dsi;
 	mipi_dsi_set_drvdata(dsi, ctx);
 
@@ -803,6 +1180,15 @@ static int pudding_p3_probe(struct mipi_dsi_device *dsi)
 	if (IS_ERR(ctx->panel.backlight))
 		return dev_err_probe(dev, PTR_ERR(ctx->panel.backlight),
 				     "failed to create backlight\n");
+
+	ctx->drm_edid = pudding_p3_build_edid();
+	if (!ctx->drm_edid)
+		return -ENOMEM;
+
+	ret = devm_add_action_or_reset(dev, pudding_p3_free_edid,
+				       (void *)ctx->drm_edid);
+	if (ret)
+		return ret;
 
 	drm_panel_add(&ctx->panel);
 
@@ -826,13 +1212,32 @@ static int pudding_p3_probe(struct mipi_dsi_device *dsi)
 		return dev_err_probe(dev, ret, "failed to attach to DSI host\n");
 	}
 
+	WRITE_ONCE(pudding_p3_panel, ctx);
 	return 0;
+}
+
+static void pudding_p3_shutdown(struct mipi_dsi_device *dsi)
+{
+	struct pudding_p3 *ctx = mipi_dsi_get_drvdata(dsi);
+
+	mutex_lock(&ctx->lock);
+	ctx->shutting_down = true;
+	if (ctx->retained) {
+		ctx->retained = false;
+		ctx->idle = false;
+		ctx->still = false;
+		pudding_p3_power_off(ctx);
+	}
+	mutex_unlock(&ctx->lock);
 }
 
 static void pudding_p3_remove(struct mipi_dsi_device *dsi)
 {
 	struct pudding_p3 *ctx = mipi_dsi_get_drvdata(dsi);
 	int ret;
+
+	WRITE_ONCE(pudding_p3_panel, NULL);
+	pudding_p3_shutdown(dsi);
 
 	ret = mipi_dsi_detach(dsi);
 	if (ret < 0)
@@ -850,6 +1255,7 @@ MODULE_DEVICE_TABLE(of, pudding_p3_of_match);
 static struct mipi_dsi_driver pudding_p3_driver = {
 	.probe = pudding_p3_probe,
 	.remove = pudding_p3_remove,
+	.shutdown = pudding_p3_shutdown,
 	.driver = {
 		.name = "panel-xiaomi-pudding-p3",
 		.of_match_table = pudding_p3_of_match,

@@ -19,6 +19,7 @@
 #include <linux/init.h>
 #include <linux/interconnect.h>
 #include <linux/interrupt.h>
+#include <linux/jiffies.h>
 #include <linux/kstrtox.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -27,10 +28,12 @@
 #include <linux/of_platform.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/reset-controller.h>
 #include <linux/remoteproc.h>
 #include <linux/sizes.h>
 #include <linux/types.h>
+#include <linux/workqueue.h>
 
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 
@@ -57,6 +60,10 @@ struct qcom_scm {
 	/* control access to the interconnect path */
 	struct mutex scm_bw_lock;
 	int scm_vote_count;
+	bool scm_bw_enabled;
+	/* the system is going to sleep: drop the vote right after a call */
+	bool scm_bw_suspended;
+	struct delayed_work scm_bw_work;
 
 	u64 dload_mode_addr;
 	void __iomem *minidump_sram;
@@ -223,6 +230,26 @@ static void qcom_scm_clk_disable(void)
 	clk_disable_unprepare(__scm->bus_clk);
 }
 
+#define QCOM_SCM_BW_AUTOSUSPEND_MS	50
+
+/* scm_bw_lock held */
+static void qcom_scm_bw_drop(struct qcom_scm *scm)
+{
+	if (!scm->scm_vote_count && scm->scm_bw_enabled) {
+		icc_set_bw(scm->path, 0, 0);
+		scm->scm_bw_enabled = false;
+	}
+}
+
+static void qcom_scm_bw_disable_work(struct work_struct *work)
+{
+	struct qcom_scm *scm = container_of(to_delayed_work(work),
+					    struct qcom_scm, scm_bw_work);
+
+	guard(mutex)(&scm->scm_bw_lock);
+	qcom_scm_bw_drop(scm);
+}
+
 static int qcom_scm_bw_enable(void)
 {
 	int ret = 0;
@@ -232,12 +259,13 @@ static int qcom_scm_bw_enable(void)
 
 	guard(mutex)(&__scm->scm_bw_lock);
 
-	if (!__scm->scm_vote_count) {
+	if (!__scm->scm_bw_enabled) {
 		ret = icc_set_bw(__scm->path, 0, UINT_MAX);
 		if (ret < 0) {
 			dev_err(__scm->dev, "failed to set bandwidth request\n");
 			return ret;
 		}
+		__scm->scm_bw_enabled = true;
 	}
 	__scm->scm_vote_count++;
 
@@ -249,10 +277,14 @@ static void qcom_scm_bw_disable(void)
 	if (!__scm->path)
 		return;
 
-	mutex_lock(&__scm->scm_bw_lock);
-	if (__scm->scm_vote_count-- == 1)
-		icc_set_bw(__scm->path, 0, 0);
-	mutex_unlock(&__scm->scm_bw_lock);
+	guard(mutex)(&__scm->scm_bw_lock);
+	if (__scm->scm_vote_count-- != 1)
+		return;
+	if (__scm->scm_bw_suspended)
+		qcom_scm_bw_drop(__scm);
+	else
+		mod_delayed_work(system_dfl_wq, &__scm->scm_bw_work,
+				 msecs_to_jiffies(QCOM_SCM_BW_AUTOSUSPEND_MS));
 }
 
 enum qcom_scm_convention qcom_scm_convention = SMC_CONVENTION_UNKNOWN;
@@ -590,26 +622,6 @@ static void qcom_scm_set_download_mode(struct qcom_scm *scm, u32 dload_mode)
 		writel_relaxed(minidump_dest, scm->minidump_sram);
 }
 
-struct qcom_scm_pas_context *devm_qcom_scm_pas_context_alloc(struct device *dev,
-							     u32 pas_id,
-							     phys_addr_t mem_phys,
-							     size_t mem_size)
-{
-	struct qcom_pas_context *ctx;
-
-	ctx = devm_kzalloc(dev, sizeof(*ctx), GFP_KERNEL);
-	if (!ctx)
-		return ERR_PTR(-ENOMEM);
-
-	ctx->dev = dev;
-	ctx->pas_id = pas_id;
-	ctx->mem_phys = mem_phys;
-	ctx->mem_size = mem_size;
-
-	return (struct qcom_scm_pas_context *)ctx;
-}
-EXPORT_SYMBOL_GPL(devm_qcom_scm_pas_context_alloc);
-
 static int __qcom_scm_pas_init_image(struct device *dev, u32 pas_id,
 				     dma_addr_t mdata_phys,
 				     struct qcom_scm_res *res)
@@ -667,9 +679,9 @@ static int qcom_scm_pas_prep_and_init_image(struct device *dev,
 	return ret ? : res.result[0];
 }
 
-static int __qcom_scm_pas_init_image2(struct device *dev, u32 pas_id,
-				      const void *metadata, size_t size,
-				      struct qcom_pas_context *ctx)
+static int qcom_scm_pas_init_image(struct device *dev, u32 pas_id,
+				   const void *metadata, size_t size,
+				   struct qcom_pas_context *ctx)
 {
 	struct qcom_scm_res res;
 	dma_addr_t mdata_phys;
@@ -709,16 +721,8 @@ static int __qcom_scm_pas_init_image2(struct device *dev, u32 pas_id,
 	return ret ? : res.result[0];
 }
 
-int qcom_scm_pas_init_image(u32 pas_id, const void *metadata, size_t size,
-			    struct qcom_scm_pas_context *ctx)
-{
-	return __qcom_scm_pas_init_image2(__scm->dev, pas_id, metadata, size,
-					  (struct qcom_pas_context *)ctx);
-}
-EXPORT_SYMBOL_GPL(qcom_scm_pas_init_image);
-
-static void __qcom_scm_pas_metadata_release(struct device *dev,
-					    struct qcom_pas_context *ctx)
+static void qcom_scm_pas_metadata_release(struct device *dev,
+					  struct qcom_pas_context *ctx)
 {
 	if (ctx->use_tzmem)
 		qcom_tzmem_free(ctx->ptr);
@@ -728,15 +732,8 @@ static void __qcom_scm_pas_metadata_release(struct device *dev,
 	ctx->ptr = NULL;
 }
 
-void qcom_scm_pas_metadata_release(struct qcom_scm_pas_context *ctx)
-{
-	__qcom_scm_pas_metadata_release(__scm->dev,
-					(struct qcom_pas_context *)ctx);
-}
-EXPORT_SYMBOL_GPL(qcom_scm_pas_metadata_release);
-
-static int __qcom_scm_pas_mem_setup(struct device *dev, u32 pas_id,
-				    phys_addr_t addr, phys_addr_t size)
+static int qcom_scm_pas_mem_setup(struct device *dev, u32 pas_id,
+				  phys_addr_t addr, phys_addr_t size)
 {
 	int ret;
 	struct qcom_scm_desc desc = {
@@ -766,12 +763,6 @@ disable_clk:
 
 	return ret ? : res.result[0];
 }
-
-int qcom_scm_pas_mem_setup(u32 pas_id, phys_addr_t addr, phys_addr_t size)
-{
-	return __qcom_scm_pas_mem_setup(__scm->dev, pas_id, addr, size);
-}
-EXPORT_SYMBOL_GPL(qcom_scm_pas_mem_setup);
 
 static void *__qcom_scm_pas_get_rsc_table(struct device *dev, u32 pas_id,
 					  void *input_rt_tzm,
@@ -826,11 +817,10 @@ free_output_rt:
 	return ret ? ERR_PTR(ret) : output_rt_tzm;
 }
 
-static void *__qcom_scm_pas_get_rsc_table2(struct device *dev,
-					   struct qcom_pas_context *ctx,
-					   void *input_rt,
-					   size_t input_rt_size,
-					   size_t *output_rt_size)
+static void *qcom_scm_pas_get_rsc_table(struct device *dev,
+					struct qcom_pas_context *ctx,
+					void *input_rt, size_t input_rt_size,
+					size_t *output_rt_size)
 {
 	struct resource_table empty_rsc = {};
 	size_t size = SZ_16K;
@@ -911,19 +901,7 @@ disable_clk:
 	return ret ? ERR_PTR(ret) : tbl_ptr;
 }
 
-struct resource_table *qcom_scm_pas_get_rsc_table(struct qcom_scm_pas_context *ctx,
-						  void *input_rt,
-						  size_t input_rt_size,
-						  size_t *output_rt_size)
-{
-	return __qcom_scm_pas_get_rsc_table2(__scm->dev,
-					     (struct qcom_pas_context *)ctx,
-					     input_rt, input_rt_size,
-					     output_rt_size);
-}
-EXPORT_SYMBOL_GPL(qcom_scm_pas_get_rsc_table);
-
-static int __qcom_scm_pas_auth_and_reset(struct device *dev, u32 pas_id)
+static int qcom_scm_pas_auth_and_reset(struct device *dev, u32 pas_id)
 {
 	int ret;
 	struct qcom_scm_desc desc = {
@@ -952,14 +930,8 @@ disable_clk:
 	return ret ? : res.result[0];
 }
 
-int qcom_scm_pas_auth_and_reset(u32 pas_id)
-{
-	return __qcom_scm_pas_auth_and_reset(__scm->dev, pas_id);
-}
-EXPORT_SYMBOL_GPL(qcom_scm_pas_auth_and_reset);
-
-static int __qcom_scm_pas_prepare_and_auth_reset(struct device *dev,
-						 struct qcom_pas_context *ctx)
+static int qcom_scm_pas_prepare_and_auth_reset(struct device *dev,
+					       struct qcom_pas_context *ctx)
 {
 	u64 handle;
 	int ret;
@@ -970,7 +942,7 @@ static int __qcom_scm_pas_prepare_and_auth_reset(struct device *dev,
 	 * memory region and then invokes a call to TrustZone to authenticate.
 	 */
 	if (!ctx->use_tzmem)
-		return __qcom_scm_pas_auth_and_reset(dev, ctx->pas_id);
+		return qcom_scm_pas_auth_and_reset(dev, ctx->pas_id);
 
 	/*
 	 * When Linux runs @ EL2 Linux must create the shmbridge itself and then
@@ -980,21 +952,14 @@ static int __qcom_scm_pas_prepare_and_auth_reset(struct device *dev,
 	if (ret)
 		return ret;
 
-	ret = __qcom_scm_pas_auth_and_reset(dev, ctx->pas_id);
+	ret = qcom_scm_pas_auth_and_reset(dev, ctx->pas_id);
 	qcom_tzmem_shm_bridge_delete(handle);
 
 	return ret;
 }
 
-int qcom_scm_pas_prepare_and_auth_reset(struct qcom_scm_pas_context *ctx)
-{
-	return __qcom_scm_pas_prepare_and_auth_reset(__scm->dev,
-						     (struct qcom_pas_context *)ctx);
-}
-EXPORT_SYMBOL_GPL(qcom_scm_pas_prepare_and_auth_reset);
-
-static int __qcom_scm_pas_set_remote_state(struct device *dev, u32 state,
-					   u32 pas_id)
+static int qcom_scm_pas_set_remote_state(struct device *dev, u32 state,
+					 u32 pas_id)
 {
 	struct qcom_scm_desc desc = {
 		.svc = QCOM_SCM_SVC_BOOT,
@@ -1012,13 +977,7 @@ static int __qcom_scm_pas_set_remote_state(struct device *dev, u32 state,
 	return ret ? : res.result[0];
 }
 
-int qcom_scm_set_remote_state(u32 state, u32 id)
-{
-	return __qcom_scm_pas_set_remote_state(__scm->dev, state, id);
-}
-EXPORT_SYMBOL_GPL(qcom_scm_set_remote_state);
-
-static int __qcom_scm_pas_shutdown(struct device *dev, u32 pas_id)
+static int qcom_scm_pas_shutdown(struct device *dev, u32 pas_id)
 {
 	int ret;
 	struct qcom_scm_desc desc = {
@@ -1047,13 +1006,7 @@ disable_clk:
 	return ret ? : res.result[0];
 }
 
-int qcom_scm_pas_shutdown(u32 pas_id)
-{
-	return __qcom_scm_pas_shutdown(__scm->dev, pas_id);
-}
-EXPORT_SYMBOL_GPL(qcom_scm_pas_shutdown);
-
-static bool __qcom_scm_pas_supported(struct device *dev, u32 pas_id)
+static bool qcom_scm_pas_supported(struct device *dev, u32 pas_id)
 {
 	int ret;
 	struct qcom_scm_desc desc = {
@@ -1074,23 +1027,17 @@ static bool __qcom_scm_pas_supported(struct device *dev, u32 pas_id)
 	return ret ? false : !!res.result[0];
 }
 
-bool qcom_scm_pas_supported(u32 pas_id)
-{
-	return __qcom_scm_pas_supported(__scm->dev, pas_id);
-}
-EXPORT_SYMBOL_GPL(qcom_scm_pas_supported);
-
 static struct qcom_pas_ops qcom_pas_ops_scm = {
 	.drv_name		= "qcom_scm",
-	.supported		= __qcom_scm_pas_supported,
-	.init_image		= __qcom_scm_pas_init_image2,
-	.mem_setup		= __qcom_scm_pas_mem_setup,
-	.get_rsc_table		= __qcom_scm_pas_get_rsc_table2,
-	.auth_and_reset		= __qcom_scm_pas_auth_and_reset,
-	.prepare_and_auth_reset	= __qcom_scm_pas_prepare_and_auth_reset,
-	.set_remote_state	= __qcom_scm_pas_set_remote_state,
-	.shutdown		= __qcom_scm_pas_shutdown,
-	.metadata_release	= __qcom_scm_pas_metadata_release,
+	.supported		= qcom_scm_pas_supported,
+	.init_image		= qcom_scm_pas_init_image,
+	.mem_setup		= qcom_scm_pas_mem_setup,
+	.get_rsc_table		= qcom_scm_pas_get_rsc_table,
+	.auth_and_reset		= qcom_scm_pas_auth_and_reset,
+	.prepare_and_auth_reset	= qcom_scm_pas_prepare_and_auth_reset,
+	.set_remote_state	= qcom_scm_pas_set_remote_state,
+	.shutdown		= qcom_scm_pas_shutdown,
+	.metadata_release	= qcom_scm_pas_metadata_release,
 };
 
 /**
@@ -2508,7 +2455,51 @@ EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_send);
  * memory-region and hands to the SCM, and only at a 4 MiB aligned address.
  * The tzmem pool is that memory; the alignment is checked rather than assumed
  * so a pool layout change fails the load loudly instead of in the TZ.
+ *
+ * A board without that region has a TZ that takes an image from any memory
+ * shared with it, such as SM6225's. That TZ refuses the image (-EINVAL) when
+ * the memory ends with the image's last page, so share the length of the
+ * metadata again, and a page, past it. Downstream never meets this, as it
+ * shares the whole of its 16 MiB heap.
  */
+static bool qcom_scm_has_qseecom_heap(struct device *dev)
+{
+	return of_property_match_string(dev->of_node, "memory-region-names",
+					"qseecom") >= 0;
+}
+
+static void *qcom_scm_qseecom_img_alloc(size_t mdt_len, size_t img_len,
+					struct qcom_tzmem_pool **pool)
+{
+	size_t size = PAGE_ALIGN(img_len + mdt_len) + PAGE_SIZE;
+	struct qcom_tzmem_pool_config cfg = {
+		.policy		= QCOM_TZMEM_POLICY_STATIC,
+		.initial_size	= size,
+	};
+	void *buf;
+
+	*pool = NULL;
+	if (qcom_scm_has_qseecom_heap(__scm->dev))
+		return qcom_tzmem_alloc(__scm->mempool, ALIGN(img_len, SZ_4M),
+					GFP_KERNEL);
+
+	*pool = qcom_tzmem_pool_new(&cfg);
+	if (IS_ERR(*pool))
+		return NULL;
+
+	buf = qcom_tzmem_alloc(*pool, size, GFP_KERNEL);
+	if (!buf)
+		qcom_tzmem_pool_free(*pool);
+
+	return buf;
+}
+
+static void qcom_scm_qseecom_img_free(void *buf, struct qcom_tzmem_pool *pool)
+{
+	qcom_tzmem_free(buf);
+	if (pool)
+		qcom_tzmem_pool_free(pool);
+}
 
 /**
  * qcom_scm_qseecom_app_start() - Load and start a QSEE trusted application.
@@ -2527,6 +2518,7 @@ int qcom_scm_qseecom_app_start(const void *img, size_t mdt_len, size_t img_len,
 {
 	struct qcom_scm_qseecom_resp res = {};
 	struct qcom_scm_desc desc = {};
+	struct qcom_tzmem_pool *pool;
 	phys_addr_t phys;
 	void *buf;
 	int ret;
@@ -2534,14 +2526,14 @@ int qcom_scm_qseecom_app_start(const void *img, size_t mdt_len, size_t img_len,
 	if (!img_len || mdt_len > img_len)
 		return -EINVAL;
 
-	buf = qcom_tzmem_alloc(__scm->mempool, ALIGN(img_len, SZ_4M), GFP_KERNEL);
+	buf = qcom_scm_qseecom_img_alloc(mdt_len, img_len, &pool);
 	if (!buf)
 		return -ENOMEM;
 	memcpy(buf, img, img_len);
 	phys = qcom_tzmem_to_phys(buf);
-	if (phys > U32_MAX || !IS_ALIGNED(phys, SZ_4M)) {
+	if (!pool && (phys > U32_MAX || !IS_ALIGNED(phys, SZ_4M))) {
 		dev_err(__scm->dev, "qseecom: image is not 4 MiB aligned (%pa)\n", &phys);
-		qcom_tzmem_free(buf);
+		qcom_scm_qseecom_img_free(buf, pool);
 		return -ENOMEM;
 	}
 
@@ -2569,7 +2561,7 @@ int qcom_scm_qseecom_app_start(const void *img, size_t mdt_len, size_t img_len,
 	qcom_scm_bw_disable();
 	qcom_scm_clk_disable();
 out_free:
-	qcom_tzmem_free(buf);
+	qcom_scm_qseecom_img_free(buf, pool);
 	if (ret)
 		return ret;
 	if (res.result != QSEECOM_RESULT_SUCCESS) {
@@ -2586,10 +2578,14 @@ EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_start);
  * qcom_scm_qseecom_app_shutdown() - Stop a QSEE trusted application started
  * with qcom_scm_qseecom_app_start().
  * @app_id: its ID
+ * @cb:     serves the listener requests the application makes while it
+ *          stops (may be NULL), as for qcom_scm_qseecom_app_send_cb()
+ * @ctx:    passed to @cb
  *
  * Return: zero on success.
  */
-int qcom_scm_qseecom_app_shutdown(u32 app_id)
+int qcom_scm_qseecom_app_shutdown(u32 app_id, qcom_scm_qseecom_listener_cb cb,
+				  void *ctx)
 {
 	struct qcom_scm_desc desc = {};
 	struct qcom_scm_qseecom_resp res = {};
@@ -2602,7 +2598,7 @@ int qcom_scm_qseecom_app_shutdown(u32 app_id)
 	desc.args[0] = app_id;
 
 	mutex_lock(&qcom_scm_qseecom_send_lock);
-	ret = qcom_scm_qseecom_call(&desc, &res);
+	ret = qcom_scm_qseecom_call_listeners(&desc, &res, cb, ctx);
 	mutex_unlock(&qcom_scm_qseecom_send_lock);
 	if (ret)
 		return ret;
@@ -2617,6 +2613,7 @@ EXPORT_SYMBOL_GPL(qcom_scm_qseecom_app_shutdown);
 static const struct of_device_id qcom_scm_qseecom_allowlist[] __maybe_unused = {
 	{ .compatible = "asus,vivobook-s15" },
 	{ .compatible = "asus,vivobook-s15-x1p4" },
+	{ .compatible = "asus,zenbook-a14-ux3407na" },
 	{ .compatible = "asus,zenbook-a14-ux3407qa" },
 	{ .compatible = "asus,zenbook-a14-ux3407ra" },
 	{ .compatible = "asus,zenbook-a16-ux3607oa" },
@@ -2626,14 +2623,17 @@ static const struct of_device_id qcom_scm_qseecom_allowlist[] __maybe_unused = {
 	{ .compatible = "ecs,liva-qc710" },
 	{ .compatible = "honor,magicbook-art-14-snapdragon" },
 	{ .compatible = "hp,elitebook-ultra-g1q" },
+	{ .compatible = "hp,elitebook-x-g2q" },
 	{ .compatible = "hp,omnibook-x14" },
 	{ .compatible = "huawei,gaokun3" },
 	{ .compatible = "lenovo,flex-5g" },
 	{ .compatible = "lenovo,ideacentre-mini-01q8x10" },
 	{ .compatible = "lenovo,thinkbook-16" },
 	{ .compatible = "lenovo,thinkpad-t14s" },
+	{ .compatible = "lenovo,thinkpad-t14s-gen7" },
 	{ .compatible = "lenovo,thinkpad-x13s", },
 	{ .compatible = "lenovo,yoga-slim7x" },
+	{ .compatible = "lenovo,yoga-slim7x-gen11" },
 	{ .compatible = "medion,sprchrgd14s1" },
 	{ .compatible = "microsoft,arcata", },
 	{ .compatible = "microsoft,surface-pro-12in", },
@@ -2642,7 +2642,9 @@ static const struct of_device_id qcom_scm_qseecom_allowlist[] __maybe_unused = {
 	{ .compatible = "microsoft,romulus13", },
 	{ .compatible = "microsoft,romulus15", },
 	{ .compatible = "qcom,glymur-crd" },
+	{ .compatible = "qcom,glymur-qcb" },
 	{ .compatible = "qcom,hamoa-iot-evk" },
+	{ .compatible = "qcom,kalambo-crd" },
 	{ .compatible = "qcom,mahua-crd" },
 	{ .compatible = "qcom,purwa-iot-evk" },
 	{ .compatible = "qcom,sc8180x-primus" },
@@ -2737,6 +2739,12 @@ static int qcom_scm_qseecom_init(struct qcom_scm *scm)
 
 #endif /* CONFIG_QCOM_QSEECOM */
 
+/*
+ * The smcinvoke command QTEE takes: older QTEEs, such as SM6225's, only have
+ * the legacy one, which downstream's smcinvoke used before the current one.
+ */
+static u32 qcom_scm_qtee_invoke_cmd = QCOM_SCM_SMCINVOKE_INVOKE;
+
 /**
  * qcom_scm_qtee_invoke_smc() - Invoke a QTEE object.
  * @inbuf: start address of memory area used for inbound buffer.
@@ -2757,7 +2765,7 @@ int qcom_scm_qtee_invoke_smc(phys_addr_t inbuf, size_t inbuf_size,
 {
 	struct qcom_scm_desc desc = {
 		.svc = QCOM_SCM_SVC_SMCINVOKE,
-		.cmd = QCOM_SCM_SMCINVOKE_INVOKE,
+		.cmd = qcom_scm_qtee_invoke_cmd,
 		.owner = ARM_SMCCC_OWNER_TRUSTED_OS,
 		.args[0] = inbuf,
 		.args[1] = inbuf_size,
@@ -2846,6 +2854,21 @@ int qcom_scm_qtee_callback_response(phys_addr_t buf, size_t buf_size,
 }
 EXPORT_SYMBOL(qcom_scm_qtee_callback_response);
 
+/**
+ * qcom_scm_qtee_is_legacy() - Does QTEE take the legacy smcinvoke command?
+ *
+ * Such a QTEE is older, and does not snoop the CPU caches: its callers must
+ * clean the buffers they share with it before an invocation and invalidate
+ * them after.
+ *
+ * Return: true if the legacy command invokes QTEE objects.
+ */
+bool qcom_scm_qtee_is_legacy(void)
+{
+	return qcom_scm_qtee_invoke_cmd == QCOM_SCM_SMCINVOKE_INVOKE_LEGACY;
+}
+EXPORT_SYMBOL(qcom_scm_qtee_is_legacy);
+
 static void qcom_scm_gunyah_wdt_free(void *data)
 {
 	struct platform_device *gunyah_wdt_dev = data;
@@ -2915,8 +2938,14 @@ static void qcom_scm_qtee_init(struct qcom_scm *scm)
 	 * handler. If it is not supported, -EIO is returned.
 	 */
 	ret = qcom_scm_qtee_invoke_smc(0, 0, 0, 0, &result, &response_type);
-	if (ret == -EIO)
-		return;
+	if (ret == -EIO) {
+		qcom_scm_qtee_invoke_cmd = QCOM_SCM_SMCINVOKE_INVOKE_LEGACY;
+		ret = qcom_scm_qtee_invoke_smc(0, 0, 0, 0, &result,
+					       &response_type);
+		if (ret == -EIO)
+			return;
+		dev_info(scm->dev, "qtee: legacy smcinvoke\n");
+	}
 
 	/* Setup QTEE interface device. */
 	qtee_dev = platform_device_register_data(scm->dev, "qcomtee",
@@ -3156,7 +3185,7 @@ static int qcom_scm_probe(struct platform_device *pdev)
 	int irq, ret;
 	int i;
 
-	scm = devm_kzalloc(&pdev->dev, sizeof(*scm), GFP_KERNEL);
+	scm = devm_kzalloc_obj(&pdev->dev, *scm);
 	if (!scm)
 		return -ENOMEM;
 
@@ -3173,6 +3202,7 @@ static int qcom_scm_probe(struct platform_device *pdev)
 				     "Failed to map minidump SRAM\n");
 
 	mutex_init(&scm->scm_bw_lock);
+	INIT_DELAYED_WORK(&scm->scm_bw_work, qcom_scm_bw_disable_work);
 
 	scm->path = devm_of_icc_get(&pdev->dev, NULL);
 	if (IS_ERR(scm->path))
@@ -3203,25 +3233,23 @@ static int qcom_scm_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	ret = of_reserved_mem_device_init(scm->dev);
+	ret = devm_of_reserved_mem_device_init(scm->dev);
 	if (ret && ret != -ENODEV)
 		return dev_err_probe(scm->dev, ret,
 				     "Failed to setup the reserved memory region for TZ mem\n");
 
 	ret = qcom_tzmem_enable(scm->dev);
-	if (ret) {
-		ret = dev_err_probe(scm->dev, ret,
-				    "Failed to enable the TrustZone memory allocator\n");
-		goto err_rmem;
-	}
+	if (ret)
+		return dev_err_probe(scm->dev, ret,
+				     "Failed to enable the TrustZone memory allocator\n");
 
 	memset(&pool_config, 0, sizeof(pool_config));
 	pool_config.initial_size = 0;
 	pool_config.policy = QCOM_TZMEM_POLICY_ON_DEMAND;
 	/*
 	 * Only a node that hands the SCM a region named "qseecom" (its heap
-	 * for trusted-application images) loads images; other devices keep
-	 * the small pool.
+	 * for trusted-application images) loads images into this pool; other
+	 * devices keep it small.
 	 */
 	if (of_property_match_string(scm->dev->of_node, "memory-region-names",
 				     "qseecom") >= 0)
@@ -3230,16 +3258,14 @@ static int qcom_scm_probe(struct platform_device *pdev)
 		pool_config.max_size = SZ_256K;
 
 	scm->mempool = devm_qcom_tzmem_pool_new(scm->dev, &pool_config);
-	if (IS_ERR(scm->mempool)) {
-		ret = dev_err_probe(scm->dev, PTR_ERR(scm->mempool),
-				    "Failed to create the SCM memory pool\n");
-		goto err_rmem;
-	}
+	if (IS_ERR(scm->mempool))
+		return dev_err_probe(scm->dev, PTR_ERR(scm->mempool),
+				     "Failed to create the SCM memory pool\n");
 
 	ret = qcom_scm_query_waitq_count(scm);
 	scm->wq_cnt = ret < 0 ? QCOM_SCM_DEFAULT_WAITQ_COUNT : ret;
-	scm->waitq_comps = devm_kcalloc(&pdev->dev, scm->wq_cnt, sizeof(*scm->waitq_comps),
-					GFP_KERNEL);
+	scm->waitq_comps = devm_kzalloc_objs(&pdev->dev, *scm->waitq_comps,
+					     scm->wq_cnt);
 	if (!scm->waitq_comps)
 		return -ENOMEM;
 
@@ -3310,10 +3336,6 @@ static int qcom_scm_probe(struct platform_device *pdev)
 	qcom_scm_gunyah_wdt_init(scm);
 
 	return 0;
-
-err_rmem:
-	of_reserved_mem_device_release(scm->dev);
-	return ret;
 }
 
 static void qcom_scm_shutdown(struct platform_device *pdev)
@@ -3321,7 +3343,47 @@ static void qcom_scm_shutdown(struct platform_device *pdev)
 	/* Clean shutdown, disable download mode to allow normal restart */
 	qcom_scm_set_download_mode(__scm, QCOM_DLOAD_NODUMP);
 	qcom_pas_ops_unregister();
+	if (__scm->path) {
+		cancel_delayed_work_sync(&__scm->scm_bw_work);
+		guard(mutex)(&__scm->scm_bw_lock);
+		qcom_scm_bw_drop(__scm);
+	}
 }
+
+/*
+ * Timers stop in s2idle, so a vote still waiting for its delayed work would
+ * keep the memory path up for the whole sleep.
+ */
+static int qcom_scm_suspend_late(struct device *dev)
+{
+	struct qcom_scm *scm = dev_get_drvdata(dev);
+
+	if (!scm->path)
+		return 0;
+
+	scoped_guard(mutex, &scm->scm_bw_lock)
+		scm->scm_bw_suspended = true;
+	cancel_delayed_work_sync(&scm->scm_bw_work);
+
+	guard(mutex)(&scm->scm_bw_lock);
+	qcom_scm_bw_drop(scm);
+
+	return 0;
+}
+
+static int qcom_scm_resume_early(struct device *dev)
+{
+	struct qcom_scm *scm = dev_get_drvdata(dev);
+
+	guard(mutex)(&scm->scm_bw_lock);
+	scm->scm_bw_suspended = false;
+
+	return 0;
+}
+
+static const struct dev_pm_ops qcom_scm_pm_ops = {
+	LATE_SYSTEM_SLEEP_PM_OPS(qcom_scm_suspend_late, qcom_scm_resume_early)
+};
 
 static const struct of_device_id qcom_scm_dt_match[] = {
 	{ .compatible = "qcom,scm" },
@@ -3342,6 +3404,7 @@ static struct platform_driver qcom_scm_driver = {
 		.name	= "qcom_scm",
 		.of_match_table = qcom_scm_dt_match,
 		.suppress_bind_attrs = true,
+		.pm = pm_sleep_ptr(&qcom_scm_pm_ops),
 	},
 	.probe = qcom_scm_probe,
 	.shutdown = qcom_scm_shutdown,

@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 config DRM_PANEL
-	bool
+	tristate
 	depends on DRM
+	select DRM_KMS_HELPER
 	help
 	  Panel registration and lookup framework.
 
@@ -314,6 +315,17 @@ config DRM_PANEL_ILITEK_ILI7807S
 	  1080x1920 MIPI DSI panel.
 
 	  If M is selected the module will be called panel-ilitek-ili7807s.
+
+config DRM_PANEL_ILITEK_ILI7836A
+	tristate "Ilitek ILI7836A-based panels"
+	depends on OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	help
+	  Say Y if you want to enable support for panels based on the
+	  Ilitek ILI7836A DDIC.
+
+	  If M is selected the module will be called panel-ilitek-ili7836a.
 
 config DRM_PANEL_ILITEK_IL9322
 	tristate "Ilitek ILI9322 320x240 QVGA panels"
@@ -797,6 +809,15 @@ config DRM_PANEL_NOVATEK_NT39016
 	  Say Y here if you want to enable support for the panels built
 	  around the Novatek NT39016 display controller.
 
+config DRM_PANEL_NOVATEK_NT51021
+	tristate "Novatek NT51021 DSI panel"
+	depends on OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	help
+	  Say Y here if you want to enable support for the panels built
+	  around the Novatek NT51021 Display controller.
+
 config DRM_PANEL_OLIMEX_LCD_OLINUXINO
 	tristate "Olimex LCD-OLinuXino panel"
 	depends on OF
@@ -823,6 +844,18 @@ config DRM_PANEL_ONEPLUS_ASTON_AA551
 	  (aston), which runs in command mode with DSC. The driver also
 	  keeps the phone's Pixelworks Iris7P display processor, through
 	  which the panel is connected, in its analog bypass.
+
+config DRM_PANEL_ONEPLUS_DODGE
+	tristate "OnePlus 13 AA569 DSC panel"
+	depends on OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	select DRM_DISPLAY_HELPER
+	select DRM_DISPLAY_DSC_HELPER
+	help
+	  Say Y here if you want to enable support for the OnePlus 13
+	  AA569_P_3_A0019 1440x3168 AMOLED DSI command mode panel with
+	  Display Stream Compression.
 
 config DRM_PANEL_ONEPLUS_INFINITI_AA601
 	tristate "OnePlus AA601 P-7-A0020 DSI panel"
@@ -919,6 +952,21 @@ config DRM_PANEL_RAYDIUM_RM692E5
 	help
 	  Say Y here if you want to enable support for Raydium RM692E5-based
 	  display panels, such as the one found in the Fairphone 5 smartphone.
+
+config DRM_PANEL_RAYDIUM_RM69220
+	tristate "Raydium RM69220-based DSI panel"
+	depends on OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	select DRM_DISPLAY_DSC_HELPER
+	select DRM_DISPLAY_HELPER
+	help
+	  Say Y here if you want to enable support for Raydium RM69220-based
+	  display panels, such as the BOE BF068MWM-TD0 which can be found in
+	  the Nothing Phone (3a).
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called panel-raydium-rm69220.
 
 config DRM_PANEL_RAYDIUM_RM692H5
 	tristate "Raydium RM692H5-based DSI panel"
@@ -1057,6 +1105,16 @@ config DRM_PANEL_SAMSUNG_AMS643AG01
 	  Say Y or M here if you want to enable support for the
 	  Samsung AMS643AG01 1080x2400 AMOLED command-mode DSI panel.
 
+config DRM_PANEL_SAMSUNG_AMS667XX01
+	tristate "Samsung AMS667XX01 panel"
+	depends on OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	help
+	  Say Y or M here if you want to enable support for the Samsung
+	  AMS667XX01 FHD Plus (2400x1080@120Hz) CMD mode panel, such as the
+	  one found in the POCO F3 smartphone.
+
 config DRM_PANEL_SAMSUNG_S6E88A0_AMS427AP24
 	tristate "Samsung AMS427AP24 panel with S6E88A0 controller"
 	depends on GPIOLIB && OF && REGULATOR
@@ -1072,6 +1130,21 @@ config DRM_PANEL_SAMSUNG_S6E88A0_AMS452EF01
 	depends on OF
 	select DRM_MIPI_DSI
 	select VIDEOMODE_HELPERS
+
+config DRM_PANEL_SAMSUNG_ANA38407
+	tristate "Samsung AMSA46AS02 panel with the ANA38407 DDIC"
+	depends on OF
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE
+	select DRM_DISPLAY_DSC_HELPER
+	select DRM_DISPLAY_HELPER
+	help
+	  Say Y or M here if you want to enable support for the
+	  Samsung AMSA46AS02 panel (2960x1848@120Hz, CMD mode, DSC)
+	  of the Samsung Galaxy Tab S9 Ultra.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called panel-samsung-ana38407.
 
 config DRM_PANEL_SAMSUNG_ATNA33XC20
 	tristate "Samsung ATNA33XC20 eDP panel"
@@ -1640,4 +1713,22 @@ config DRM_PANEL_XINPENG_XPP055C272
 	  Say Y here if you want to enable support for the Xinpeng
 	  XPP055C272 controller for 720x1280 LCD panels with MIPI/RGB/SPI
 	  system interfaces.
+
+config DRM_PANEL_MOTOROLA_BERLNA_TIANMA
+	bool "Motorola Edge 2021 (berlna) Tianma NT36672E DSC panel"
+	depends on OF
+	depends on DRM=y
+	depends on DRM_MIPI_DSI
+	depends on BACKLIGHT_CLASS_DEVICE=y
+	select DRM_KMS_HELPER
+	select DRM_DISPLAY_DSC_HELPER
+	select DRM_DISPLAY_HELPER
+	help
+	  Say Y here to support the Tianma NT36672E DSC video panel of the
+	  Motorola edge 2021 (berlna), 1080x2460 at 144 Hz. The driver takes
+	  over the panel the bootloader left running, keeping the bias it
+	  set; the backlight is the PMIC's WLED, not this driver's.
+	  Built in only: the supplies it keeps enabled across a rebind
+	  would be lost if it were unloaded.
+
 endmenu

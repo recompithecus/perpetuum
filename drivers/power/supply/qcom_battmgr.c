@@ -14,6 +14,7 @@
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/overflow.h>
+#include <linux/pm_wakeup.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/reboot.h>
@@ -169,9 +170,17 @@ MODULE_PARM_DESC(charge_hold_floor,
 #define NOTIF_OPLUS_TYPEC_STATE_CHANGE			0x55
 #define NOTIF_OPLUS_PLUGIN_IRQ				0x57
 #define NOTIF_OPLUS_APSD_DONE				0x58
+/* Observed on SM8750: 0x64 correlates with USB/Type-C detach, 0x7f with attach/charger updates. */
+#define NOTIF_OPLUS_SM8750_DETACH_EVENT			0x64
 #define NOTIF_OPLUS_UFCS_DISABLE_MOS			0x73
 #define NOTIF_OPLUS_PD_SOURCECAP_DONE			0x79
 #define NOTIF_OPLUS_POWER_ROLE_STATUS			0x7d
+#define NOTIF_OPLUS_SM8750_CHARGER_STATE_UPDATE		0x7f
+
+#define NOTIF_XM_PROPERTY				0x50
+#define BATTMGR_XM_PROPERTY_GET				0x50
+#define BATTMGR_XM_PROPERTY_SET				0x51
+#define XM_NIGHT_CHARGING				39
 
 #define BATTMGR_OPLUS_PROPERTY_SET			0x300
 #define BATTMGR_OPLUS_PROPERTY_GET			0x301
@@ -535,6 +544,10 @@ struct qcom_battmgr {
 	bool detached;
 
 	enum qcom_battmgr_variant variant;
+	/* Report firmware state without changing the charger configuration. */
+	bool read_only;
+	/* Permit only SM8750 OTG VBUS control properties in read-only mode. */
+	bool allow_otg_vbus;
 
 	struct power_supply *ac_psy;
 	struct power_supply *bat_psy;
@@ -594,9 +607,10 @@ struct qcom_battmgr {
 	/*
 	 * Charging held off while the charger stays connected: the system
 	 * runs from the charger and the battery neither charges nor drains.
-	 * Applied as a charge current limit of 0.
+	 * Applied as a charge current limit of 0 or the Xiaomi night switch.
 	 */
 	bool charge_inhibited;
+	bool xm_night_charging;
 	bool force_discharge;
 	/*
 	 * The battery fell below charge_hold_floor and has not yet climbed
@@ -620,6 +634,7 @@ struct qcom_battmgr {
 	int design_uah;
 
 	struct work_struct enable_work;
+	struct delayed_work usb_changed_work;
 	struct delayed_work hold_work;
 	struct work_struct oplus_otg_work;
 	struct work_struct oplus_charging_work;
@@ -682,12 +697,32 @@ static bool qcom_battmgr_property_opcode(u32 opcode)
 	case BATTMGR_USB_PROPERTY_SET:
 	case BATTMGR_WLS_PROPERTY_GET:
 	case BATTMGR_WLS_PROPERTY_SET:
+	case BATTMGR_XM_PROPERTY_GET:
+	case BATTMGR_XM_PROPERTY_SET:
 	case BATTMGR_OPLUS_PROPERTY_GET:
 	case BATTMGR_OPLUS_PROPERTY_SET:
 		return true;
 	default:
 		return false;
 	}
+}
+
+static bool qcom_battmgr_is_otg_vbus_write(const void *data, size_t len)
+{
+	const struct qcom_battmgr_property_request *req = data;
+	u32 opcode, property;
+
+	if (len < sizeof(*req))
+		return false;
+
+	opcode = le32_to_cpu(req->hdr.opcode);
+	if (opcode != BATTMGR_USB_PROPERTY_SET)
+		return false;
+
+	property = le32_to_cpu(req->property);
+	return property == USB_OTG_AP_ENABLE ||
+	       property == USB_OTG_BOOST_CURRENT ||
+	       property == USB_OTG_VBUS_REGULATOR_ENABLE;
 }
 
 /* Called with @battmgr->lock held. */
@@ -702,6 +737,19 @@ static int qcom_battmgr_request(struct qcom_battmgr *battmgr, void *data, size_t
 	guard(mutex)(&battmgr->send_lock);
 	if (battmgr->detached)
 		return -ENODEV;
+
+	if (battmgr->read_only &&
+	    (opcode == BATTMGR_BAT_PROPERTY_SET ||
+	     (opcode == BATTMGR_USB_PROPERTY_SET &&
+	      !(battmgr->allow_otg_vbus &&
+		qcom_battmgr_is_otg_vbus_write(data, len))) ||
+	     opcode == BATTMGR_WLS_PROPERTY_SET ||
+	     opcode == BATTMGR_OPLUS_PROPERTY_SET)) {
+		dev_dbg_ratelimited(battmgr->dev,
+				    "read-only: suppress firmware SET opcode %#x\n",
+				    opcode);
+		return 0;
+	}
 
 	spin_lock_irqsave(&battmgr->rx_lock, flags);
 	reinit_completion(&battmgr->ack);
@@ -1071,10 +1119,16 @@ static bool qcom_battmgr_thresholds_kept(struct qcom_battmgr *battmgr)
 	return end && end < 100;
 }
 
+static bool qcom_battmgr_host_thresholds(struct qcom_battmgr *battmgr)
+{
+	return battmgr->variant == ASUS_BATTMGR_AI2202 ||
+	       battmgr->variant == XIAOMI_BATTMGR_SM8475;
+}
+
 static bool qcom_battmgr_has_charge_hold(struct qcom_battmgr *battmgr)
 {
 	return battmgr->variant == QCOM_BATTMGR_SM8550 ||
-	       battmgr->variant == ASUS_BATTMGR_AI2202;
+	       qcom_battmgr_host_thresholds(battmgr);
 }
 
 /*
@@ -1184,6 +1238,10 @@ static bool qcom_battmgr_oplus_source_online(struct qcom_battmgr *battmgr)
 }
 
 /*
+ * Xiaomi SM8475 reports a constant 10 W and can still report charging
+ * when the system draws more than the USB source supplies. Derive net
+ * power from the signed battery current and voltage.
+ *
  * The Kaanapali Oplus firmware describes only its own buck. While the host
  * holds the buck input at zero an external charger owns charging, and the
  * direction of the battery current tells the status. Its power reading is
@@ -1198,8 +1256,8 @@ static bool qcom_battmgr_oplus_source_online(struct qcom_battmgr *battmgr)
  * buck input, until it gives the input back. A forced discharge suspends the
  * input, and the current tells the status as for any suspended input.
  */
-static int qcom_battmgr_bat_oplus_update(struct qcom_battmgr *battmgr,
-					 enum power_supply_property psp)
+static int qcom_battmgr_bat_measured_update(struct qcom_battmgr *battmgr,
+					    enum power_supply_property psp)
 {
 	struct qcom_battmgr_status *status = &battmgr->status;
 	int ret;
@@ -1224,6 +1282,16 @@ static int qcom_battmgr_bat_oplus_update(struct qcom_battmgr *battmgr,
 	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET, BATT_STATUS, 0);
 	if (ret)
 		goto out_unlock;
+
+	if (battmgr->variant == XIAOMI_BATTMGR_SM8475) {
+		/* The gauge drifts by a few mA at rest while USB carries the load. */
+		if (battmgr->charge_limit.held && status->status == POWER_SUPPLY_STATUS_CHARGING &&
+		    abs(status->current_now) < 10000)
+			status->status = POWER_SUPPLY_STATUS_NOT_CHARGING;
+		else if (status->status == POWER_SUPPLY_STATUS_CHARGING && status->current_now < 0)
+			status->status = POWER_SUPPLY_STATUS_DISCHARGING;
+		goto out_unlock;
+	}
 
 	if (qcom_battmgr_oplus_charge_held(battmgr) &&
 	    battmgr->oplus.behaviour != POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE &&
@@ -1288,7 +1356,7 @@ static int qcom_battmgr_bat_get(struct qcom_battmgr *battmgr,
 	enum qcom_battmgr_unit unit = battmgr->unit;
 	int ret;
 
-	if (battmgr->variant == ASUS_BATTMGR_AI2202) {
+	if (qcom_battmgr_host_thresholds(battmgr)) {
 		switch (psp) {
 		case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
 			val->intval = READ_ONCE(battmgr->info.charge_ctrl_start);
@@ -1348,9 +1416,10 @@ static int qcom_battmgr_bat_get(struct qcom_battmgr *battmgr,
 	if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
 	    battmgr->variant == QCOM_BATTMGR_X1E80100)
 		ret = qcom_battmgr_bat_sc8280xp_update(battmgr, psp);
-	else if (battmgr->variant == OPLUS_BATTMGR_KAANAPALI ||
+	else if (battmgr->variant == XIAOMI_BATTMGR_SM8475 ||
+		 battmgr->variant == OPLUS_BATTMGR_KAANAPALI ||
 		 battmgr->variant == OPLUS_BATTMGR_SM8750)
-		ret = qcom_battmgr_bat_oplus_update(battmgr, psp);
+		ret = qcom_battmgr_bat_measured_update(battmgr, psp);
 	else
 		ret = qcom_battmgr_bat_sm8350_update(battmgr, psp);
 
@@ -1376,7 +1445,8 @@ static int qcom_battmgr_bat_get(struct qcom_battmgr *battmgr,
 	case POWER_SUPPLY_PROP_STATUS:
 		val->intval = battmgr->status.status;
 		/* The firmware still counts a held charge as charging. */
-		if (((READ_ONCE(battmgr->charge_inhibited) &&
+		if (battmgr->variant != XIAOMI_BATTMGR_SM8475 &&
+		    ((READ_ONCE(battmgr->charge_inhibited) &&
 		      !READ_ONCE(battmgr->hold_floor_low)) ||
 		     READ_ONCE(battmgr->threshold_hold)) &&
 		    val->intval == POWER_SUPPLY_STATUS_CHARGING)
@@ -1411,9 +1481,6 @@ static int qcom_battmgr_bat_get(struct qcom_battmgr *battmgr,
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		val->intval = battmgr->status.current_now;
-		/* Xiaomi SM8475 charger firmware uses positive current for discharge. */
-		if (battmgr->variant == XIAOMI_BATTMGR_SM8475)
-			val->intval = -val->intval;
 		break;
 	case POWER_SUPPLY_PROP_POWER_NOW:
 		val->intval = battmgr->status.power_now;
@@ -1547,7 +1614,7 @@ static int qcom_battmgr_set_charge_control(struct qcom_battmgr *battmgr,
 		.delta_soc = cpu_to_le32(delta_soc),
 	};
 
-	if (battmgr->variant == ASUS_BATTMGR_AI2202)
+	if (qcom_battmgr_host_thresholds(battmgr))
 		return 0;
 
 	return qcom_battmgr_request(battmgr, &request, sizeof(request));
@@ -1560,6 +1627,8 @@ static int qcom_battmgr_set_charge_start_threshold(struct qcom_battmgr *battmgr,
 	u32 target_soc, delta_soc;
 	int ret;
 
+	if (battmgr->variant == XIAOMI_BATTMGR_SM8475 && !start_soc)
+		min_soc = 0;
 	start_soc = clamp(start_soc, min_soc, CHARGE_CTRL_START_THR_MAX);
 
 	mutex_lock(&battmgr->lock);
@@ -1600,7 +1669,10 @@ static int qcom_battmgr_set_charge_end_threshold(struct qcom_battmgr *battmgr, i
 	end_soc = clamp(end_soc, min_soc, CHARGE_CTRL_END_THR_MAX);
 
 	mutex_lock(&battmgr->lock);
-	if (battmgr->info.charge_ctrl_start && end_soc > battmgr->info.charge_ctrl_start)
+	if (battmgr->variant == XIAOMI_BATTMGR_SM8475 && end_soc == 100 &&
+	    !battmgr->info.charge_ctrl_start)
+		delta_soc = end_soc;
+	else if (battmgr->info.charge_ctrl_start && end_soc > battmgr->info.charge_ctrl_start)
 		delta_soc = end_soc - battmgr->info.charge_ctrl_start;
 
 	ret = qcom_battmgr_set_charge_control(battmgr, end_soc, delta_soc);
@@ -1625,7 +1697,7 @@ static int qcom_battmgr_charge_control_thresholds_init(struct qcom_battmgr *batt
 	int ret;
 	u8 en, end_soc, start_soc, delta_soc;
 
-	if (battmgr->variant == ASUS_BATTMGR_AI2202) {
+	if (qcom_battmgr_host_thresholds(battmgr)) {
 		battmgr->info.charge_ctrl_end = CHARGE_CTRL_END_THR_MAX;
 		return 0;
 	}
@@ -1711,9 +1783,15 @@ static int qcom_battmgr_set_charge_behaviour(struct qcom_battmgr *battmgr, int b
 
 	mutex_lock(&battmgr->lock);
 	/* The hold work follows the level only while a hold is asked for. */
-	if (inhibited && battmgr->service_up &&
-	    !qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET, BATT_CAPACITY, 0))
-		qcom_battmgr_hold_floor_follow(battmgr, battmgr->status.percent);
+	if (inhibited && battmgr->service_up) {
+		ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET,
+						    BATT_CAPACITY, 0);
+		if (!ret)
+			qcom_battmgr_hold_floor_follow(battmgr, battmgr->status.percent);
+		else if (battmgr->variant == XIAOMI_BATTMGR_SM8475)
+			goto out_unlock;
+		ret = 0;
+	}
 	was = battmgr->charge_inhibited;
 	WRITE_ONCE(battmgr->charge_inhibited, inhibited);
 	if (inhibited != was || (!force && !battmgr->force_discharge))
@@ -2023,6 +2101,11 @@ static int qcom_battmgr_oplus_set_charging(struct qcom_battmgr *battmgr);
 static int qcom_battmgr_bat_oplus_is_writeable(struct power_supply *psy,
 					       enum power_supply_property psp)
 {
+	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
+
+	if (battmgr->read_only)
+		return 0;
+
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
@@ -2109,6 +2192,9 @@ static int qcom_battmgr_oplus_set_behaviour(struct qcom_battmgr *battmgr, int be
 	bool resume = false;
 	int ret = 0;
 
+	if (battmgr->read_only)
+		return -EROFS;
+
 	if (behaviour < 0 || behaviour >= BITS_PER_TYPE(u8) ||
 	    !(OPLUS_SM8750_BEHAVIOURS & BIT(behaviour)))
 		return -EINVAL;
@@ -2152,6 +2238,9 @@ static int qcom_battmgr_oplus_set_threshold(struct qcom_battmgr *battmgr,
 {
 	struct qcom_battmgr_oplus *oplus = &battmgr->oplus;
 
+	if (battmgr->read_only)
+		return -EROFS;
+
 	if (value < 0 || value > 100)
 		return -EINVAL;
 	if (psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD && !value)
@@ -2181,6 +2270,9 @@ static int qcom_battmgr_bat_oplus_set(struct qcom_battmgr *battmgr,
 				      const union power_supply_propval *pval)
 {
 	int ret;
+
+	if (battmgr->read_only)
+		return -EROFS;
 
 	if (!qcom_battmgr_service_wait(battmgr))
 		return -EAGAIN;
@@ -2556,7 +2648,7 @@ static int qcom_battmgr_usb_get_property(struct power_supply *psy,
 
 	/* Only with a pack gauge, which measures the battery's status. */
 	if (psp == POWER_SUPPLY_PROP_STATUS) {
-		ret = qcom_battmgr_bat_oplus_update(battmgr, psp);
+		ret = qcom_battmgr_bat_measured_update(battmgr, psp);
 		if (!ret)
 			val->intval = battmgr->status.status;
 		return ret;
@@ -2604,6 +2696,9 @@ static int qcom_battmgr_usb_is_writeable(struct power_supply *psy,
 {
 	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
 
+	if (battmgr->read_only)
+		return 0;
+
 	return (battmgr->variant == QCOM_BATTMGR_SM8550 ||
 		battmgr->variant == OPLUS_BATTMGR_SM8550 ||
 		battmgr->variant == OPLUS_BATTMGR_SM8750 ||
@@ -2630,6 +2725,9 @@ static int qcom_battmgr_usb_set_property(struct power_supply *psy,
 	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
 	u32 limit = pval->intval < 0 ? UINT_MAX : pval->intval;
 	int ret;
+
+	if (battmgr->read_only)
+		return -EROFS;
 
 	if (!qcom_battmgr_service_wait(battmgr))
 		return -EAGAIN;
@@ -2883,6 +2981,14 @@ static void qcom_battmgr_supplies_changed(struct qcom_battmgr *battmgr)
 			power_supply_changed(supplies[i]);
 }
 
+static void qcom_battmgr_usb_changed_worker(struct work_struct *work)
+{
+	struct qcom_battmgr *battmgr = container_of(work, struct qcom_battmgr,
+						    usb_changed_work.work);
+
+	power_supply_changed(battmgr->usb_psy);
+}
+
 static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
 				      const struct qcom_battmgr_message *msg,
 				      int len)
@@ -2899,8 +3005,12 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
 	notification &= 0xff;
 
 	/* Any event may be a source or OTG the boost must give way to. */
-	if (READ_ONCE(battmgr->wls_boost_on))
+	if (!battmgr->read_only && READ_ONCE(battmgr->wls_boost_on))
 		schedule_work(&battmgr->wls_boost_work);
+
+	/* Xiaomi sends this alongside the standard battery and USB events. */
+	if (battmgr->variant == XIAOMI_BATTMGR_SM8475 && notification == NOTIF_XM_PROPERTY)
+		return;
 
 	/* The Oplus events describe the USB input; supplies of it reread it. */
 	if (battmgr->variant == OPLUS_BATTMGR_KAANAPALI ||
@@ -2908,40 +3018,68 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
 		switch (notification) {
 		case NOTIF_OPLUS_OTG_ENABLE:
 		case NOTIF_OPLUS_OTG_DISABLE:
-			battmgr->oplus.otg_state =
-				notification == NOTIF_OPLUS_OTG_ENABLE;
-			schedule_work(&battmgr->oplus_otg_work);
-			if (battmgr->variant == OPLUS_BATTMGR_SM8750 &&
-			    !battmgr->oplus.otg_state)
-				schedule_work(&battmgr->oplus_cid_work);
+			if (!battmgr->read_only || battmgr->allow_otg_vbus) {
+				battmgr->oplus.otg_state =
+					notification == NOTIF_OPLUS_OTG_ENABLE;
+				schedule_work(&battmgr->oplus_otg_work);
+				if (!battmgr->read_only &&
+				    battmgr->variant == OPLUS_BATTMGR_SM8750 &&
+				    !battmgr->oplus.otg_state)
+					schedule_work(&battmgr->oplus_cid_work);
+			}
 			power_supply_changed(battmgr->usb_psy);
 			return;
 		case NOTIF_OPLUS_PLUGIN_IRQ:
-			if (battmgr->variant == OPLUS_BATTMGR_SM8750)
+			if (!battmgr->read_only &&
+			    battmgr->variant == OPLUS_BATTMGR_SM8750)
 				schedule_work(&battmgr->oplus_cid_work);
 			fallthrough;
 		case NOTIF_OPLUS_APSD_DONE:
 		case NOTIF_OPLUS_PD_SOURCECAP_DONE:
-			if (qcom_battmgr_oplus_host_charging(battmgr))
+			if (!battmgr->read_only &&
+			    qcom_battmgr_oplus_host_charging(battmgr))
 				schedule_work(&battmgr->oplus_charging_work);
 			power_supply_changed(battmgr->usb_psy);
+			if (battmgr->variant == OPLUS_BATTMGR_SM8750) {
+				if (battmgr->bat_psy)
+					power_supply_changed(battmgr->bat_psy);
+				if (battmgr->service_up)
+					mod_delayed_work(system_dfl_wq,
+							 &battmgr->oplus_poll_work,
+							 msecs_to_jiffies(2000));
+			}
 			return;
 		case NOTIF_OPLUS_TYPEC_STATE_CHANGE:
 		case NOTIF_OPLUS_POWER_ROLE_STATUS:
-			if (battmgr->variant == OPLUS_BATTMGR_SM8750)
+			if (!battmgr->read_only &&
+			    battmgr->variant == OPLUS_BATTMGR_SM8750)
 				schedule_work(&battmgr->oplus_cid_work);
 			power_supply_changed(battmgr->usb_psy);
 			return;
 		case NOTIF_OPLUS_CID_DETECT:
-			if (battmgr->variant == OPLUS_BATTMGR_SM8750)
+			if (!battmgr->read_only &&
+			    battmgr->variant == OPLUS_BATTMGR_SM8750)
 				schedule_work(&battmgr->oplus_cid_work);
 			return;
 		case NOTIF_OPLUS_UFCS_DISABLE_MOS:
 			return;
+		case NOTIF_OPLUS_SM8750_DETACH_EVENT:
+		case NOTIF_OPLUS_SM8750_CHARGER_STATE_UPDATE:
+			if (battmgr->usb_psy)
+				power_supply_changed(battmgr->usb_psy);
+			if (battmgr->bat_psy)
+				power_supply_changed(battmgr->bat_psy);
+			if (battmgr->variant == OPLUS_BATTMGR_SM8750 &&
+			    battmgr->service_up)
+				mod_delayed_work(system_dfl_wq,
+						 &battmgr->oplus_poll_work,
+						 msecs_to_jiffies(2000));
+			return;
 		}
 	}
 
-	if (qcom_battmgr_has_charge_hold(battmgr) && battmgr->bat_psy) {
+	if (!battmgr->read_only && qcom_battmgr_has_charge_hold(battmgr) &&
+	    battmgr->bat_psy) {
 		switch (notification) {
 		case NOTIF_BAT_STATUS:
 		case NOTIF_BAT_PROPERTY:
@@ -2971,9 +3109,19 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
 		power_supply_changed(battmgr->bat_psy);
 		break;
 	case NOTIF_USB_PROPERTY:
-		if (battmgr->variant == OPLUS_BATTMGR_SM8750)
+		if (!battmgr->read_only &&
+		    battmgr->variant == OPLUS_BATTMGR_SM8750)
 			schedule_work(&battmgr->oplus_cid_work);
-		power_supply_changed(battmgr->usb_psy);
+		/*
+		 * Glymur's firmware sends these at 100 to 300 Hz while a USB-C
+		 * charger is connected: one uevent a second is enough there.
+		 * Everywhere else a charger shows up at once.
+		 */
+		if (battmgr->variant == QCOM_BATTMGR_X1E80100)
+			schedule_delayed_work(&battmgr->usb_changed_work,
+					      msecs_to_jiffies(1000));
+		else
+			power_supply_changed(battmgr->usb_psy);
 		break;
 	case NOTIF_WLS_PROPERTY:
 		if (battmgr->wls_psy)
@@ -3110,8 +3258,9 @@ static void qcom_battmgr_sc8280xp_callback(struct qcom_battmgr *battmgr,
 		source = le32_to_cpu(resp->status.charging_source);
 		qcom_battmgr_sc8280xp_set_online(battmgr->ac_psy, &battmgr->ac.online,
 						 source == BATTMGR_CHARGING_SOURCE_AC);
-		qcom_battmgr_sc8280xp_set_online(battmgr->usb_psy, &battmgr->usb.online,
-						 source == BATTMGR_CHARGING_SOURCE_USB);
+		if (battmgr->variant != QCOM_BATTMGR_X1E80100)
+			qcom_battmgr_sc8280xp_set_online(battmgr->usb_psy, &battmgr->usb.online,
+							 source == BATTMGR_CHARGING_SOURCE_USB);
 		qcom_battmgr_sc8280xp_set_online(battmgr->wls_psy, &battmgr->wireless.online,
 						 source == BATTMGR_CHARGING_SOURCE_WIRELESS);
 		if (battmgr->info.last_full_capacity != 0) {
@@ -3167,7 +3316,8 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 		return;
 	}
 
-	if (battmgr->variant == OPLUS_BATTMGR_KAANAPALI &&
+	if ((battmgr->variant == OPLUS_BATTMGR_KAANAPALI ||
+	     battmgr->variant == OPLUS_BATTMGR_SM8750) &&
 	    opcode == BATTMGR_OPLUS_GAUGE_BUFFER) {
 		const struct qcom_battmgr_oplus_buffer_response *buffer = (const void *)resp;
 		unsigned int i;
@@ -3217,7 +3367,7 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 					"invalid payload length for %#x request: %zd\n",
 					property, payload_len);
 				battmgr->error = -ENODATA;
-				return;
+				goto out_complete;
 			}
 
 			battmgr->error = le32_to_cpu(resp->intval.result);
@@ -3232,6 +3382,16 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 	}
 
 	switch (opcode) {
+	case BATTMGR_XM_PROPERTY_GET:
+	case BATTMGR_XM_PROPERTY_SET:
+		if (payload_len != sizeof(resp->intval)) {
+			battmgr->error = -ENODATA;
+			break;
+		}
+		battmgr->error = le32_to_cpu(resp->intval.result);
+		if (!battmgr->error && opcode == BATTMGR_XM_PROPERTY_GET)
+			battmgr->xm_night_charging = le32_to_cpu(resp->intval.value);
+		break;
 	case BATTMGR_BAT_PROPERTY_GET:
 		property = le32_to_cpu(resp->intval.property);
 		if ((battmgr->variant == XIAOMI_BATTMGR_SM8350 ||
@@ -3244,7 +3404,7 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 					 "invalid payload length for BATT_MODEL_NAME request: %zd\n",
 					 payload_len);
 				battmgr->error = -ENODATA;
-				return;
+				goto out_complete;
 			}
 		} else {
 			if (payload_len != sizeof(resp->intval)) {
@@ -3252,7 +3412,7 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 					 "invalid payload length for %#x request: %zd\n",
 					 property, payload_len);
 				battmgr->error = -ENODATA;
-				return;
+				goto out_complete;
 			}
 
 			battmgr->error = le32_to_cpu(resp->intval.result);
@@ -3289,8 +3449,9 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			battmgr->info.voltage_max = le32_to_cpu(resp->intval.value);
 			break;
 		case BATT_CURR_NOW:
-			/* Oplus firmware counts discharge as positive. */
-			if (battmgr->variant == OPLUS_BATTMGR_KAANAPALI ||
+			/* These firmwares count discharge as positive. */
+			if (battmgr->variant == XIAOMI_BATTMGR_SM8475 ||
+			    battmgr->variant == OPLUS_BATTMGR_KAANAPALI ||
 			    battmgr->variant == OPLUS_BATTMGR_SM8750)
 				battmgr->status.current_now = -le32_to_cpu(resp->intval.value); /* FG1 + FG2 */
 			else
@@ -3368,7 +3529,7 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 				 "invalid payload length for %#x request: %zd\n",
 				 property, payload_len);
 			battmgr->error = -ENODATA;
-			return;
+			goto out_complete;
 		}
 
 		battmgr->error = le32_to_cpu(resp->intval.result);
@@ -3414,7 +3575,7 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 				 "invalid payload length for %#x request: %zd\n",
 				 property, payload_len);
 			battmgr->error = -ENODATA;
-			return;
+			goto out_complete;
 		}
 
 		battmgr->error = le32_to_cpu(resp->intval.result);
@@ -3470,6 +3631,20 @@ static bool qcom_battmgr_expected(struct qcom_battmgr *battmgr,
 	       le32_to_cpu(resp->intval.property) == battmgr->pending_property;
 }
 
+static bool qcom_battmgr_is_charger_notification(const void *data, size_t len, void *priv)
+{
+	const struct qcom_battmgr_message *msg = data;
+	unsigned int notification;
+
+	if (le32_to_cpu(msg->hdr.opcode) != BATTMGR_NOTIFICATION ||
+	    len != sizeof(msg->hdr) + sizeof(msg->notification))
+		return false;
+
+	notification = le32_to_cpu(msg->notification) & 0xff;
+
+	return notification == NOTIF_USB_PROPERTY || notification == NOTIF_WLS_PROPERTY;
+}
+
 static void qcom_battmgr_callback(const void *data, size_t len, void *priv)
 {
 	const struct pmic_glink_hdr *hdr = data;
@@ -3495,6 +3670,30 @@ static void qcom_battmgr_callback(const void *data, size_t len, void *priv)
 	spin_unlock_irqrestore(&battmgr->rx_lock, flags);
 }
 
+/*
+ * On M81 the battery limit takes a cooling index even though it reads
+ * back in microamps. Never write a current there. Xiaomi's night charge
+ * switch inhibits the battery charger while keeping the USB path live.
+ * Check the switch again after cable events and charger service restarts.
+ */
+static int qcom_battmgr_xm_hold(struct qcom_battmgr *battmgr, bool hold)
+{
+	int ret;
+
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_XM_PROPERTY_GET,
+					    XM_NIGHT_CHARGING, 0);
+	if (ret && hold)
+		return ret;
+	if (ret || battmgr->xm_night_charging != hold) {
+		ret = qcom_battmgr_request_property(battmgr, BATTMGR_XM_PROPERTY_SET,
+						    XM_NIGHT_CHARGING, hold);
+		if (ret)
+			return ret;
+	}
+	battmgr->charge_limit.held = hold;
+	return 0;
+}
+
 /* Called with @battmgr->lock held. */
 static int qcom_battmgr_apply_charge_limit(struct qcom_battmgr *battmgr)
 {
@@ -3506,6 +3705,16 @@ static int qcom_battmgr_apply_charge_limit(struct qcom_battmgr *battmgr)
 	/* The enable worker applies the state once the service is up. */
 	if (!battmgr->service_up)
 		return 0;
+
+	if (battmgr->variant == XIAOMI_BATTMGR_SM8475) {
+		if (held) {
+			ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET,
+							    USB_ONLINE, 0);
+			if (ret)
+				return ret;
+		}
+		return qcom_battmgr_xm_hold(battmgr, held && battmgr->usb.online);
+	}
 
 	/*
 	 * A charge current of 0 holds the charge: the input stays on and
@@ -3576,6 +3785,7 @@ static void qcom_battmgr_hold_worker(struct work_struct *work)
 						    struct qcom_battmgr, hold_work);
 	struct qcom_battmgr_charge_limit *limit = &battmgr->charge_limit;
 	bool online, resend = false, changed = false, keep, thresholds;
+	bool sampled = false;
 
 	mutex_lock(&battmgr->lock);
 	/* The enable worker sends the limits when the service is back. */
@@ -3593,12 +3803,25 @@ static void qcom_battmgr_hold_worker(struct work_struct *work)
 	thresholds = qcom_battmgr_thresholds_kept(battmgr);
 	if ((battmgr->charge_inhibited || thresholds) &&
 	    !qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET, BATT_CAPACITY, 0)) {
+		sampled = battmgr->status.percent <= 100;
 		if (battmgr->charge_inhibited)
 			changed = qcom_battmgr_hold_floor_follow(battmgr, battmgr->status.percent);
 		if (qcom_battmgr_threshold_follow(battmgr, battmgr->status.percent))
 			changed = true;
 	} else if (!thresholds && battmgr->threshold_hold) {
 		changed = qcom_battmgr_threshold_follow(battmgr, battmgr->status.percent);
+	}
+
+	if (battmgr->variant == XIAOMI_BATTMGR_SM8475) {
+		bool hold = online && sampled && qcom_battmgr_charge_held(battmgr);
+
+		resend = online && (thresholds || battmgr->charge_inhibited);
+		if ((hold || limit->held) && qcom_battmgr_xm_hold(battmgr, hold)) {
+			dev_err_ratelimited(battmgr->dev, "failed to update charge hold\n");
+			resend = true;
+		}
+		WRITE_ONCE(battmgr->hold_resending, resend);
+		goto out_unlock;
 	}
 
 	keep = online && (battmgr->charge_inhibited || battmgr->threshold_hold ||
@@ -3687,6 +3910,9 @@ static int qcom_battmgr_charge_limit_init(struct qcom_battmgr *battmgr)
 	struct thermal_cooling_device *cdev;
 	struct device *dev = battmgr->dev;
 	int count, i, ret;
+
+	if (battmgr->variant == XIAOMI_BATTMGR_SM8475)
+		return 0;
 
 	if (!device_property_present(dev, prop))
 		return 0;
@@ -3970,6 +4196,29 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
 	if (ret)
 		dev_err(battmgr->dev, "failed to request power notifications\n");
 
+	/*
+	 * Read-only mode subscribes to firmware telemetry notifications only;
+	 * skip OTG, re-attach, charging-policy, and charge-limit work. On
+	 * SM8750, keep read-only telemetry polling enabled so current-direction
+	 * status transitions are reported without waiting on firmware events.
+	 */
+	if (battmgr->read_only) {
+		if (battmgr->allow_otg_vbus &&
+		    battmgr->variant == OPLUS_BATTMGR_SM8750) {
+			ret = qcom_battmgr_request_property(battmgr,
+							    BATTMGR_USB_PROPERTY_SET,
+							    USB_OTG_AP_ENABLE, 1);
+			if (ret)
+				dev_err(battmgr->dev,
+					"failed to enable OTG control from AP\n");
+		}
+		mutex_unlock(&battmgr->lock);
+		if (battmgr->variant == OPLUS_BATTMGR_SM8750)
+			mod_delayed_work(system_dfl_wq, &battmgr->oplus_poll_work, 0);
+		qcom_battmgr_supplies_changed(battmgr);
+		return;
+	}
+
 	if (battmgr->variant == OPLUS_BATTMGR_KAANAPALI) {
 		u32 cid, in_status;
 
@@ -4042,13 +4291,14 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
 	}
 
 	if (battmgr->charge_limit.num_levels || battmgr->charge_limit.host_ua ||
-	    battmgr->charge_inhibited || battmgr->variant == ASUS_BATTMGR_AI2202) {
+	    battmgr->charge_inhibited || qcom_battmgr_host_thresholds(battmgr)) {
 		/* A restarted firmware holds its defaults again. */
 		battmgr->charge_limit.max_ua = 0;
 		battmgr->charge_limit.applied_ua = 0;
 		battmgr->charge_limit.held = false;
-		if (battmgr->charge_limit.state || battmgr->charge_limit.host_ua ||
-		    battmgr->charge_inhibited)
+		if (battmgr->variant != XIAOMI_BATTMGR_SM8475 &&
+		    (battmgr->charge_limit.state || battmgr->charge_limit.host_ua ||
+		     battmgr->charge_inhibited))
 			qcom_battmgr_apply_charge_limit(battmgr);
 	}
 	/* And its own voltage limit. */
@@ -4057,7 +4307,7 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
 
 	if (qcom_battmgr_oplus_host_charging(battmgr))
 		mod_delayed_work(system_dfl_wq, &battmgr->oplus_poll_work, 0);
-	if (battmgr->variant == ASUS_BATTMGR_AI2202)
+	if (qcom_battmgr_host_thresholds(battmgr))
 		mod_delayed_work(system_dfl_wq, &battmgr->hold_work, 0);
 
 	/*
@@ -4308,10 +4558,22 @@ static void qcom_battmgr_oplus_otg_worker(struct work_struct *work)
 
 	mutex_lock(&battmgr->lock);
 	/* SM8750 follows the firmware's OTG notifications as they come. */
-	if (battmgr->variant == OPLUS_BATTMGR_SM8750)
+	if (battmgr->variant == OPLUS_BATTMGR_SM8750) {
 		want = oplus->otg_state;
-	else
+		if (want) {
+			ret = qcom_battmgr_request_property(battmgr,
+							    BATTMGR_USB_PROPERTY_GET,
+							    USB_ONLINE, 0);
+			if (ret || battmgr->usb.online) {
+				dev_info(battmgr->dev,
+					 "OTG boost skipped: external USB VBUS %s (%d)\n",
+					 ret ? "check failed" : "online", ret);
+				goto out;
+			}
+		}
+	} else {
 		want = qcom_battmgr_oplus_otg_wanted(battmgr);
+	}
 	/* OTG takes the converter from the wireless coil. */
 	if (want && battmgr->wls_boost_on) {
 		qcom_battmgr_wls_boost_off(battmgr);
@@ -4858,7 +5120,11 @@ static void qcom_battmgr_oplus_check_floor(struct qcom_battmgr *battmgr, bool on
 
 	mutex_lock(&battmgr->lock);
 	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET, BATT_VOLT_NOW, 0);
-	uv = battmgr->status.voltage_now;
+	if (battmgr->oplus.series_cells > 1)
+		uv = battmgr->oplus.gauge_valid ?
+		     battmgr->oplus.gauge[OPLUS_GAUGE_CELL_MIN_MV] * 1000 : 0;
+	else
+		uv = battmgr->status.voltage_now;
 	mutex_unlock(&battmgr->lock);
 	if (ret)
 		return;
@@ -4896,13 +5162,17 @@ static void qcom_battmgr_oplus_poll_worker(struct work_struct *work)
 	if (!battmgr->service_up)
 		return;
 
+	/* Read-only mode has no host charging policy except SM8750 telemetry polling. */
+	if (battmgr->read_only && battmgr->variant != OPLUS_BATTMGR_SM8750)
+		return;
+
 	wls = qcom_battmgr_oplus_wls_online(battmgr);
 
 	/* The battery under a running wireless boost, checked as it polls. */
-	if (READ_ONCE(battmgr->wls_boost_on))
+	if (!battmgr->read_only && READ_ONCE(battmgr->wls_boost_on))
 		schedule_work(&battmgr->wls_boost_work);
 
-	if (qcom_battmgr_bat_oplus_update(battmgr, POWER_SUPPLY_PROP_STATUS) ||
+	if (qcom_battmgr_bat_measured_update(battmgr, POWER_SUPPLY_PROP_STATUS) ||
 	    qcom_battmgr_bat_sm8350_update(battmgr, POWER_SUPPLY_PROP_CAPACITY) ||
 	    qcom_battmgr_usb_sm8350_update(battmgr, POWER_SUPPLY_PROP_ONLINE))
 		goto out;
@@ -4918,7 +5188,7 @@ static void qcom_battmgr_oplus_poll_worker(struct work_struct *work)
 
 	mutex_lock(&battmgr->lock);
 	/* The host keeps the charge thresholds: follow the charge level. */
-	policy_changed = qcom_battmgr_oplus_follow_policy(battmgr);
+	policy_changed = battmgr->read_only ? false : qcom_battmgr_oplus_follow_policy(battmgr);
 	status = battmgr->status.status;
 	percent = battmgr->status.percent;
 	online = battmgr->usb.online;
@@ -4945,7 +5215,7 @@ static void qcom_battmgr_oplus_poll_worker(struct work_struct *work)
 		qcom_battmgr_oplus_check_floor(battmgr, online);
 
 	/* A Kaanapali boost follows a source that comes and a sink that goes. */
-	if (battmgr->variant == OPLUS_BATTMGR_KAANAPALI &&
+	if (!battmgr->read_only && battmgr->variant == OPLUS_BATTMGR_KAANAPALI &&
 	    READ_ONCE(battmgr->oplus.otg_on))
 		schedule_work(&battmgr->oplus_otg_work);
 
@@ -5058,11 +5328,26 @@ out:
 	return ret;
 }
 
+static void qcom_battmgr_xm_release(struct qcom_battmgr *battmgr)
+{
+	if (battmgr->variant != XIAOMI_BATTMGR_SM8475)
+		return;
+
+	guard(mutex)(&battmgr->lock);
+	battmgr->charge_inhibited = false;
+	battmgr->threshold_hold = false;
+	battmgr->info.charge_ctrl_end = CHARGE_CTRL_END_THR_MAX;
+	if (battmgr->service_up && battmgr->charge_limit.held &&
+	    qcom_battmgr_xm_hold(battmgr, false))
+		dev_warn(battmgr->dev, "failed to release charge hold\n");
+}
+
 /* Fail the requests to come: the client goes away right after this. */
 static void qcom_battmgr_detach(void *data)
 {
 	struct qcom_battmgr *battmgr = data;
 
+	qcom_battmgr_xm_release(battmgr);
 	guard(mutex)(&battmgr->send_lock);
 	battmgr->detached = true;
 }
@@ -5205,7 +5490,7 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 	struct device *dev = &adev->dev;
 	int ret;
 
-	battmgr = devm_kzalloc(dev, sizeof(*battmgr), GFP_KERNEL);
+	battmgr = devm_kzalloc_obj(dev, *battmgr);
 	if (!battmgr)
 		return -ENOMEM;
 
@@ -5234,10 +5519,22 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 	else
 		battmgr->variant = QCOM_BATTMGR_SM8350;
 
+	battmgr->read_only = device_property_read_bool(dev, "oneplus,read-only");
+	battmgr->allow_otg_vbus = device_property_read_bool(dev, "oneplus,allow-otg-vbus");
+	if (battmgr->read_only) {
+		if (battmgr->allow_otg_vbus)
+			dev_info(battmgr->dev,
+				 "read-only mode: firmware property writes suppressed (OTG VBUS allowlisted)\n");
+		else
+			dev_info(battmgr->dev,
+				 "read-only mode: firmware property writes suppressed\n");
+	}
+
 	/* No end threshold: the firmware ends the charge. */
 	battmgr->oplus.end_threshold = 100;
 
-	if (battmgr->variant == OPLUS_BATTMGR_KAANAPALI &&
+	if ((battmgr->variant == OPLUS_BATTMGR_KAANAPALI ||
+	     battmgr->variant == OPLUS_BATTMGR_SM8750) &&
 	    !device_property_read_u32(dev, "oneplus,series-cells", &battmgr->oplus.series_cells) &&
 	    !battmgr->oplus.series_cells)
 		return dev_err_probe(dev, -EINVAL, "invalid oneplus,series-cells\n");
@@ -5302,7 +5599,7 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 			psy_desc = &asus_ai2202_bat_psy_desc;
 		else if (battmgr->variant == OPLUS_BATTMGR_SM8750)
 			psy_desc = &oplus_sm8750_bat_psy_desc;
-		else if (battmgr->variant == QCOM_BATTMGR_SM8550)
+		else if (qcom_battmgr_has_charge_hold(battmgr))
 			psy_desc = &qcom_sm8550_bat_psy_desc;
 		else if (battmgr->variant == OPLUS_BATTMGR_KAANAPALI)
 			psy_desc = &oplus_kaanapali_bat_psy_desc;
@@ -5353,6 +5650,11 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 
 	ret = devm_work_autocancel(dev, &battmgr->enable_work,
 				   qcom_battmgr_enable_worker);
+	if (ret)
+		return ret;
+
+	ret = devm_delayed_work_autocancel(dev, &battmgr->usb_changed_work,
+					   qcom_battmgr_usb_changed_worker);
 	if (ret)
 		return ret;
 
@@ -5448,6 +5750,13 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 			return ret;
 	}
 
+	if (battmgr->variant != QCOM_BATTMGR_SC8280XP &&
+	    battmgr->variant != QCOM_BATTMGR_X1E80100) {
+		device_set_wakeup_capable(dev, true);
+		pmic_glink_client_set_wakeup_filter(battmgr->client,
+						    qcom_battmgr_is_charger_notification);
+	}
+
 	pmic_glink_client_register(battmgr->client);
 
 	battmgr->service_deadline = jiffies + QCOM_BATTMGR_SERVICE_WAIT;
@@ -5473,6 +5782,7 @@ static void qcom_battmgr_shutdown(struct auxiliary_device *adev)
 	if (!battmgr)
 		return;
 
+	qcom_battmgr_xm_release(battmgr);
 	if (battmgr->variant == ASUS_BATTMGR_AI2202)
 		qcom_battmgr_asus_resume_usb_input(battmgr);
 

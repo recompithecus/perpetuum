@@ -3,6 +3,7 @@
  * Copyright (c) 2020 Collabora Ltd.
  */
 #include <linux/arm-smccc.h>
+#include <linux/bitops.h>
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/init.h>
@@ -74,6 +75,7 @@ struct scpsys_domain {
 	int num_subsys_clks;
 	struct clk_bulk_data *subsys_clks;
 	struct regulator *supply;
+	bool powered;
 };
 
 struct scpsys {
@@ -695,6 +697,44 @@ static int scpsys_modem_sec_power_on(bool on)
 	return 0;
 }
 
+static void scpsys_ext_buck_iso_clear(struct scpsys_domain *pd)
+{
+	struct scpsys *scpsys = pd->scpsys;
+	unsigned long mask = pd->data->ext_buck_iso_mask;
+	unsigned int bit;
+
+	if (!pd->data->ext_buck_iso_offs)
+		return;
+
+	if (MTK_SCPD_CAPS(pd, MTK_SCPD_EXT_BUCK_ISO_SETCLR)) {
+		for_each_set_bit(bit, &mask, 32)
+			regmap_write(scpsys->base,
+				     pd->data->ext_buck_iso_offs + 8,
+				     BIT(bit));
+	} else if (MTK_SCPD_CAPS(pd, MTK_SCPD_EXT_BUCK_ISO)) {
+		regmap_clear_bits(scpsys->base, pd->data->ext_buck_iso_offs,
+				  pd->data->ext_buck_iso_mask);
+	}
+}
+
+static void scpsys_ext_buck_iso_set_setclr(struct scpsys_domain *pd)
+{
+	struct scpsys *scpsys = pd->scpsys;
+	u32 mask = pd->data->ext_buck_iso_mask;
+	int bit;
+
+	if (!pd->data->ext_buck_iso_offs ||
+	    !MTK_SCPD_CAPS(pd, MTK_SCPD_EXT_BUCK_ISO_SETCLR))
+		return;
+
+	for (bit = 31; bit >= 0; bit--) {
+		if (mask & BIT(bit))
+			regmap_write(scpsys->base,
+				     pd->data->ext_buck_iso_offs + 4,
+				     BIT(bit));
+	}
+}
+
 static int scpsys_power_on(struct generic_pm_domain *genpd)
 {
 	struct scpsys_domain *pd = container_of(genpd, struct scpsys_domain, genpd);
@@ -709,9 +749,7 @@ static int scpsys_power_on(struct generic_pm_domain *genpd)
 	if (ret)
 		goto err_reg;
 
-	if (pd->data->ext_buck_iso_offs && MTK_SCPD_CAPS(pd, MTK_SCPD_EXT_BUCK_ISO))
-		regmap_clear_bits(scpsys->base, pd->data->ext_buck_iso_offs,
-				  pd->data->ext_buck_iso_mask);
+	scpsys_ext_buck_iso_clear(pd);
 
 	if (MTK_SCPD_CAPS(pd, MTK_SCPD_MODEM_SECURE_PWRSEQ))
 		ret = scpsys_modem_sec_power_on(true);
@@ -764,6 +802,7 @@ static int scpsys_power_on(struct generic_pm_domain *genpd)
 			goto err_enable_bus_protect;
 	}
 
+	pd->powered = true;
 	return 0;
 
 err_enable_bus_protect:
@@ -778,8 +817,11 @@ err_disable_subsys_clks:
 					   pd->subsys_clks);
 err_pwr_ack:
 	clk_bulk_disable_unprepare(pd->num_clks, pd->clks);
+	scpsys_ext_buck_iso_set_setclr(pd);
 err_reg:
 	scpsys_regulator_disable(pd->supply);
+	dev_err(scpsys->dev, "%s: failed to power on: %d\n",
+		pd->genpd.name, ret);
 	return ret;
 }
 
@@ -787,6 +829,14 @@ static int scpsys_power_off_internal(struct scpsys_domain *pd)
 {
 	struct scpsys *scpsys = pd->scpsys;
 	int ret;
+
+	/*
+	 * genpd_sync_power_on() during system resume ignores power_on()
+	 * failures and still marks the domain ON; avoid double-disabling
+	 * clocks and supplies if power_on() did not succeed.
+	 */
+	if (!pd->powered)
+		return 0;
 
 	ret = scpsys_bus_protect_enable(pd, 0);
 	if (ret < 0)
@@ -831,8 +881,11 @@ static int scpsys_power_off_internal(struct scpsys_domain *pd)
 
 	clk_bulk_disable_unprepare(pd->num_clks, pd->clks);
 
+	scpsys_ext_buck_iso_set_setclr(pd);
+
 	scpsys_regulator_disable(pd->supply);
 
+	pd->powered = false;
 	return 0;
 }
 
@@ -894,7 +947,7 @@ generic_pm_domain *scpsys_add_one_domain(struct scpsys *scpsys, struct device_no
 		return ERR_PTR(-EINVAL);
 	}
 
-	pd = devm_kzalloc(scpsys->dev, sizeof(*pd), GFP_KERNEL);
+	pd = devm_kzalloc_obj(scpsys->dev, *pd);
 	if (!pd)
 		return ERR_PTR(-ENOMEM);
 
@@ -923,12 +976,14 @@ generic_pm_domain *scpsys_add_one_domain(struct scpsys *scpsys, struct device_no
 				pd->num_clks++;
 		}
 
-		pd->clks = devm_kcalloc(scpsys->dev, pd->num_clks, sizeof(*pd->clks), GFP_KERNEL);
+		pd->clks = devm_kzalloc_objs(scpsys->dev, *pd->clks,
+					     pd->num_clks);
 		if (!pd->clks)
 			return ERR_PTR(-ENOMEM);
 
-		pd->subsys_clks = devm_kcalloc(scpsys->dev, pd->num_subsys_clks,
-					       sizeof(*pd->subsys_clks), GFP_KERNEL);
+		pd->subsys_clks = devm_kzalloc_objs(scpsys->dev,
+						    *pd->subsys_clks,
+						    pd->num_subsys_clks);
 		if (!pd->subsys_clks)
 			return ERR_PTR(-ENOMEM);
 
@@ -1089,6 +1144,16 @@ static void scpsys_remove_one_domain(struct scpsys_domain *pd, bool powered_on)
 			"failed to remove domain '%s' : %d - state may be inconsistent\n",
 			pd->genpd.name, ret);
 
+	/*
+	 * Domains with MTK_SCPD_KEEP_DEFAULT_OFF are registered as off and were
+	 * never powered on by this driver (nothing can use them before the
+	 * provider is added), so their clocks were never enabled. If the
+	 * bootloader left one on, running the power-off sequence here would
+	 * disable clocks that are not enabled.
+	 */
+	if (MTK_SCPD_CAPS(pd, MTK_SCPD_KEEP_DEFAULT_OFF))
+		goto put_clocks;
+
 	if (powered_on) {
 		if (scpsys->soc_data->type == SCPSYS_MTCMOS_TYPE_HW_VOTER)
 			scpsys_hwv_power_off_internal(pd);
@@ -1096,6 +1161,7 @@ static void scpsys_remove_one_domain(struct scpsys_domain *pd, bool powered_on)
 			scpsys_power_off_internal(pd);
 	}
 
+put_clocks:
 	clk_bulk_put(pd->num_clks, pd->clks);
 	clk_bulk_put(pd->num_subsys_clks, pd->subsys_clks);
 }
@@ -1204,8 +1270,8 @@ static int scpsys_get_bus_protection_legacy(struct device *dev, struct scpsys *s
 		return 0;
 	}
 
-	scpsys->bus_prot = devm_kmalloc_array(dev, num_regmaps,
-					      sizeof(*scpsys->bus_prot), GFP_KERNEL);
+	scpsys->bus_prot = devm_kmalloc_objs(dev, *scpsys->bus_prot,
+					     num_regmaps);
 	if (!scpsys->bus_prot)
 		return -ENOMEM;
 
@@ -1237,8 +1303,8 @@ static int scpsys_get_bus_protection(struct device *dev, struct scpsys *scpsys)
 				     "Cannot get access controllers: expected %u, got %d\n",
 				     soc->num_bus_prot_blocks, num_handles);
 
-	scpsys->bus_prot = devm_kmalloc_array(dev, soc->num_bus_prot_blocks,
-					      sizeof(*scpsys->bus_prot), GFP_KERNEL);
+	scpsys->bus_prot = devm_kmalloc_objs(dev, *scpsys->bus_prot,
+					     soc->num_bus_prot_blocks);
 	if (!scpsys->bus_prot)
 		return -ENOMEM;
 
@@ -1293,6 +1359,10 @@ static const struct of_device_id scpsys_of_match[] = {
 	{
 		.compatible = "mediatek,mt6897-power-controller",
 		.data = &mt6897_scpsys_data,
+	},
+	{
+		.compatible = "mediatek,mt6897-hwv-power-controller",
+		.data = &mt6897_scpsys_hwv_data,
 	},
 	{
 		.compatible = "mediatek,mt8167-power-controller",
@@ -1369,7 +1439,7 @@ static int scpsys_probe(struct platform_device *pdev)
 
 	num_domains = soc->num_domains + soc->num_hwv_domains;
 
-	scpsys = devm_kzalloc(dev, struct_size(scpsys, domains, num_domains), GFP_KERNEL);
+	scpsys = devm_kzalloc_flex(dev, *scpsys, domains, num_domains);
 	if (!scpsys)
 		return -ENOMEM;
 

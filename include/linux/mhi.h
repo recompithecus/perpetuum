@@ -687,11 +687,33 @@ int mhi_pm_resume(struct mhi_controller *mhi_cntrl);
  * Resume the device irrespective of its MHI state. As per the MHI spec, devices
  * has to be in M3 state during resume. But some devices seem to be in a
  * different MHI state other than M3 but they continue working fine if allowed.
- * This API is intented to be used for such devices.
+ * This API is intended to be used for such devices.
  *
  * Return: 0 if the resume succeeds, a negative error code otherwise
  */
 int mhi_pm_resume_force(struct mhi_controller *mhi_cntrl);
+
+/**
+ * mhi_pm_fast_suspend - Suspend the host side of MHI and leave the device in M2
+ * @mhi_cntrl: MHI controller
+ *
+ * For a link the platform keeps usable for the device while the host sleeps:
+ * the device is not sent M3 and can still reach host memory. The host stops
+ * accessing the device, and its state reads MHI_STATE_M3_FAST until
+ * mhi_pm_fast_resume(), the only way out of this suspend.
+ *
+ * Return: 0 if the host side is suspended, -EBUSY if the device is in use or
+ * did not enter M2, another negative error code otherwise
+ */
+int mhi_pm_fast_suspend(struct mhi_controller *mhi_cntrl);
+
+/**
+ * mhi_pm_fast_resume - Resume MHI from mhi_pm_fast_suspend()
+ * @mhi_cntrl: MHI controller
+ *
+ * Return: 0 if the resume succeeds, a negative error code otherwise
+ */
+int mhi_pm_fast_resume(struct mhi_controller *mhi_cntrl);
 
 /**
  * mhi_download_rddm_image - Download ramdump image from device for

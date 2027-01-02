@@ -16,6 +16,7 @@
 
 #include <drm/display/drm_dsc.h>
 #include <drm/display/drm_dsc_helper.h>
+#include <drm/drm_crtc.h>
 #include <drm/drm_mipi_dsi.h>
 #include <drm/drm_modes.h>
 #include <drm/drm_panel.h>
@@ -43,6 +44,7 @@ struct nt36532_desc {
 
 struct nt36532 {
 	struct drm_panel panel;
+	struct drm_connector *liuqin_connector;
 	struct mipi_dsi_device *dsi;
 	struct mipi_dsi_device *dsi_sec;
 	const struct nt36532_desc *desc;
@@ -156,8 +158,21 @@ static void xiaomi_pipa_reset(struct gpio_desc *gpio)
 	usleep_range(12000, 13000);
 }
 
+static bool liuqin_is_90hz(struct nt36532 *nt)
+{
+	struct drm_connector *connector = nt->liuqin_connector;
+	struct drm_crtc *crtc;
+
+	if (!connector || !connector->state)
+		return false;
+
+	crtc = connector->state->crtc;
+	return crtc && crtc->state && drm_mode_vrefresh(&crtc->state->mode) == 90;
+}
+
 static void xiaomi_pipa_init(struct mipi_dsi_multi_context *ctx)
 {
+	struct nt36532 *nt = mipi_dsi_get_drvdata(ctx->dsi);
 
 	nt36532_write(ctx, 0xff, 0x27);
 	nt36532_write(ctx, 0xfb, 0x01);
@@ -353,8 +368,14 @@ static void xiaomi_pipa_init(struct mipi_dsi_multi_context *ctx)
 
 	nt36532_write(ctx, 0xff, 0x10);
 	nt36532_write(ctx, 0xfb, 0x01);
-	nt36532_write(ctx, 0xb3, 0x40);
-	nt36532_write(ctx, 0xb2, 0x91);
+	/* M81 uses a separate TDDI timing table at 90 Hz. */
+	if (liuqin_is_90hz(nt)) {
+		nt36532_write(ctx, 0xb3, 0x80);
+		nt36532_write(ctx, 0xb2, 0x00);
+	} else {
+		nt36532_write(ctx, 0xb3, 0x40);
+		nt36532_write(ctx, 0xb2, 0x91);
+	}
 	nt36532_write(ctx, 0x90, 0x03);
 	nt36532_write(ctx, 0x91,
 			       0x89, 0x28, 0x00, 0x14, 0xd2, 0x00, 0x01, 0xf4,
@@ -487,13 +508,47 @@ static int nt36532_unprepare(struct drm_panel *panel)
 	return 0;
 }
 
+/*
+ * On M81, 60 Hz extends vertical blanking, while 90 Hz extends the
+ * horizontal front porch to 250 pixels per link. DSC compresses only
+ * the active pixels, so the link clocks stay within 0.12% of 120 Hz.
+ */
+static const struct drm_display_mode xiaomi_modes[] = {
+	{
+		DRM_MODE("1800x2880", DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
+			 785245, 1800, 2000, 2004, 2096, 0,
+			 2880, 2906, 2908, 3122, 0, 0),
+		.width_mm = 148,
+		.height_mm = 237,
+	}, {
+		DRM_MODE("1800x2880", DRM_MODE_TYPE_DRIVER,
+			 673228, 1800, 2300, 2304, 2396, 0,
+			 2880, 2906, 2908, 3122, 0, 0),
+		.width_mm = 148,
+		.height_mm = 237,
+	}, {
+		DRM_MODE("1800x2880", DRM_MODE_TYPE_DRIVER,
+			 785245, 1800, 2000, 2004, 2096, 0,
+			 2880, 6028, 6030, 6244, 0, 0),
+		.width_mm = 148,
+		.height_mm = 237,
+	},
+};
+
 static int nt36532_get_modes(struct drm_panel *panel,
 			     struct drm_connector *connector)
 {
 	struct nt36532 *nt = to_nt36532(panel);
+	unsigned int count = nt->desc->num_modes;
 	unsigned int i;
 
-	for (i = 0; i < nt->desc->num_modes; i++) {
+	if (nt->desc->modes == xiaomi_modes &&
+	    of_device_is_compatible(panel->dev->of_node, "xiaomi,liuqin-nt36532")) {
+		nt->liuqin_connector = connector;
+		count = ARRAY_SIZE(xiaomi_modes);
+	}
+
+	for (i = 0; i < count; i++) {
 		struct drm_display_mode *mode;
 
 		mode = drm_mode_duplicate(connector->dev, &nt->desc->modes[i]);
@@ -507,7 +562,7 @@ static int nt36532_get_modes(struct drm_panel *panel,
 	connector->display_info.width_mm = nt->desc->modes[0].width_mm;
 	connector->display_info.height_mm = nt->desc->modes[0].height_mm;
 
-	return nt->desc->num_modes;
+	return count;
 }
 
 static const struct drm_panel_funcs nt36532_funcs = {
@@ -699,16 +754,8 @@ static const struct nt36532_desc tb373fu_tianma = {
 	.init = tb373fu_tianma_init,
 };
 
-static const struct drm_display_mode xiaomi_pipa_mode = {
-	DRM_MODE("1800x2880", DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
-		 785245, 1800, 2000, 2004, 2096, 0,
-		 2880, 2906, 2908, 3122, 0, 0),
-	.width_mm = 148,
-	.height_mm = 237,
-};
-
 static const struct nt36532_desc xiaomi_pipa = {
-	.modes = &xiaomi_pipa_mode,
+	.modes = xiaomi_modes,
 	.num_modes = 1,
 	.hs_rate = 998137000,
 	.mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_CLOCK_NON_CONTINUOUS |

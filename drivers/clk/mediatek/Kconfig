@@ -381,6 +381,30 @@ config COMMON_CLK_MT6877
 	  This driver supports MediaTek MT6877 APMIXEDSYS, MCUSYS and GPU PLL
 	  clocks.
 
+config COMMON_CLK_MT6897
+	tristate "Clock driver for MediaTek MT6897"
+	depends on (ARCH_MEDIATEK && ARM64) || COMPILE_TEST
+	select COMMON_CLK_MEDIATEK
+	help
+	  This driver supports MediaTek MT6897 topckgen and pericfg_ao clocks.
+
+config COMMON_CLK_MT6897_CAM
+	tristate "Clock driver for MediaTek MT6897 camera and I2C wrappers"
+	depends on COMMON_CLK_MT6897
+	help
+	  This driver supports MediaTek MT6897 VLP CAMTG, IMP_IIC_WRAP_EN/ES,
+	  CAMSYS_MAIN, and CAM_VCORE clocks.
+
+config COMMON_CLK_MT6897_VDEC
+	tristate "Clock driver for MediaTek MT6897 VDEC and MMINFRA"
+	depends on (ARCH_MEDIATEK && ARM64) || COMPILE_TEST
+	select COMMON_CLK_MEDIATEK
+	help
+	  This driver supports MediaTek MT6897 vdecsys, vdecsys-soc and
+	  mminfra-config clock gates used by the hardware video decoder,
+	  SMI commons, and multimedia IOMMUs. Say Y or M if you want
+	  hardware video decode support on MT6897 platforms.
+
 config COMMON_CLK_MT7622
 	tristate "Clock driver for MediaTek MT7622"
 	depends on ARCH_MEDIATEK || COMPILE_TEST

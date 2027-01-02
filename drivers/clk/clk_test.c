@@ -3738,11 +3738,470 @@ static struct kunit_suite clk_hw_get_dev_of_node_test_suite = {
 	.test_cases = clk_hw_get_dev_of_node_test_cases,
 };
 
+static const struct clk_init_data clk_parse_clkspec_1_init_data = {
+	.name = "clk_parse_clkspec_1",
+	.ops = &empty_clk_ops,
+};
+
+static const struct clk_init_data clk_parse_clkspec_2_init_data = {
+	.name = "clk_parse_clkspec_2",
+	.ops = &empty_clk_ops,
+};
+
+struct clk_parse_clkspec_ctx {
+	struct device_node *cons_np;
+};
+
+static int clk_parse_clkspec_init(struct kunit *test)
+{
+	struct device_node *prov1_np, *prov2_np;
+	struct clk_parse_clkspec_ctx *ctx;
+	struct clk_hw *hw1, *hw2;
+
+	ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, ctx);
+	test->priv = ctx;
+
+	KUNIT_ASSERT_EQ(test, 0, of_overlay_apply_kunit(test, kunit_clk_parse_clkspec));
+
+	/* Register provider 1 */
+	hw1 = kunit_kzalloc(test, sizeof(*hw1), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, hw1);
+	hw1->init = &clk_parse_clkspec_1_init_data;
+
+	prov1_np = of_find_compatible_node(NULL, NULL, "test,clock-provider1");
+	KUNIT_ASSERT_NOT_NULL(test, prov1_np);
+	of_node_put_kunit(test, prov1_np);
+
+	KUNIT_ASSERT_EQ(test, 0, of_clk_hw_register_kunit(test, prov1_np, hw1));
+	KUNIT_ASSERT_EQ(test, 0, of_clk_add_hw_provider_kunit(test, prov1_np, of_clk_hw_simple_get, hw1));
+
+	/* Register provider 2 */
+	hw2 = kunit_kzalloc(test, sizeof(*hw2), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, hw2);
+	hw2->init = &clk_parse_clkspec_2_init_data;
+
+	prov2_np = of_find_compatible_node(NULL, NULL, "test,clock-provider2");
+	KUNIT_ASSERT_NOT_NULL(test, prov2_np);
+	of_node_put_kunit(test, prov2_np);
+
+	KUNIT_ASSERT_EQ(test, 0, of_clk_hw_register_kunit(test, prov2_np, hw2));
+	KUNIT_ASSERT_EQ(test, 0, of_clk_add_hw_provider_kunit(test, prov2_np, of_clk_hw_simple_get, hw2));
+
+	ctx->cons_np = of_find_compatible_node(NULL, NULL, "test,clock-consumer");
+	KUNIT_ASSERT_NOT_NULL(test, ctx->cons_np);
+	of_node_put_kunit(test, ctx->cons_np);
+
+	return 0;
+}
+
+/* Test DT phandle lookups using correct index or name succeed */
+static void clk_parse_clkspec_with_correct_index_and_name(struct kunit *test)
+{
+	struct clk_parse_clkspec_ctx *ctx = test->priv;
+	struct clk_hw *hw1, *hw2, *hw3, *hw4;
+
+	/* Get clocks by index */
+	hw1 = of_clk_get_hw(ctx->cons_np, 0, NULL);
+	KUNIT_EXPECT_NOT_ERR_OR_NULL(test, hw1);
+
+	hw2 = of_clk_get_hw(ctx->cons_np, 1, NULL);
+	KUNIT_EXPECT_NOT_ERR_OR_NULL(test, hw2);
+	KUNIT_EXPECT_PTR_NE(test, hw1, hw2);
+
+	/* Get clocks by name */
+	hw3 = of_clk_get_hw(ctx->cons_np, 0, "first_clock");
+	KUNIT_EXPECT_NOT_ERR_OR_NULL(test, hw3);
+	KUNIT_EXPECT_PTR_EQ(test, hw1, hw3);
+
+	hw4 = of_clk_get_hw(ctx->cons_np, 0, "second_clock");
+	KUNIT_EXPECT_NOT_ERR_OR_NULL(test, hw4);
+	KUNIT_EXPECT_PTR_EQ(test, hw2, hw4);
+}
+
+/* Test DT phandle lookups using wrong index or name fail */
+static void clk_parse_clkspec_with_incorrect_index_and_name(struct kunit *test)
+{
+	struct clk_parse_clkspec_ctx *ctx = test->priv;
+	struct clk_hw *hw;
+
+	/* Get clock by index */
+	hw = of_clk_get_hw(ctx->cons_np, 2, NULL);
+	KUNIT_EXPECT_TRUE(test, IS_ERR(hw));
+
+	/* Get clock by name */
+	hw = of_clk_get_hw(ctx->cons_np, 0, "third_clock");
+	KUNIT_EXPECT_TRUE(test, IS_ERR(hw));
+}
+
+/*
+ * Verify that of_clk_get_parent_name() returns the correct clock name when
+ * looking up by index through the consumer's clocks property.
+ */
+static void of_clk_get_parent_name_gets_parent_name(struct kunit *test)
+{
+	struct clk_parse_clkspec_ctx *ctx = test->priv;
+	const char *expected_name = "clk_parse_clkspec_1";
+
+	KUNIT_EXPECT_STREQ(test, expected_name,
+			   of_clk_get_parent_name(ctx->cons_np, 0));
+}
+
+static void of_clk_get_hw_maps_thru_nexus(struct kunit *test)
+{
+	struct clk_parse_clkspec_ctx *ctx = test->priv;
+	struct clk_hw *expected;
+	struct device_node *np;
+
+	np = clk_of_find_node_by_name_kunit(test, NULL, "kunit-clock-nexus-child");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, np);
+	expected = of_clk_get_hw(ctx->cons_np, 1, NULL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, expected);
+
+	KUNIT_EXPECT_PTR_EQ(test, expected, of_clk_get_hw(np, 0, NULL));
+}
+
+static struct kunit_case clk_parse_clkspec_test_cases[] = {
+	KUNIT_CASE(clk_parse_clkspec_with_correct_index_and_name),
+	KUNIT_CASE(clk_parse_clkspec_with_incorrect_index_and_name),
+	KUNIT_CASE(of_clk_get_parent_name_gets_parent_name),
+	KUNIT_CASE(of_clk_get_hw_maps_thru_nexus),
+	{}
+};
+
+/* Test suite to verify clk_parse_clkspec() */
+static struct kunit_suite clk_parse_clkspec_test_suite = {
+	.name = "clk_parse_clkspec",
+	.init = clk_parse_clkspec_init,
+	.test_cases = clk_parse_clkspec_test_cases,
+};
+
+struct handoff_fixture {
+	struct clk_dummy_context upstream;
+	struct clk_multiple_parent_ctx orphan;
+	struct clk_dummy_context trigger;
+	struct clk_hw source;
+	struct clk_hw gate;
+	struct clk *clk;
+	struct clk *other;
+	struct clk *src;
+	bool selected;
+	bool voted;
+	bool fail_release;
+	bool fail_prepare;
+	bool fail_source;
+	bool fail_vote;
+	unsigned int parks;
+	unsigned int selects;
+};
+
+static int handoff_prepare(struct clk_hw *hw)
+{
+	struct handoff_fixture *f = container_of(hw, struct handoff_fixture, source);
+
+	return f->fail_prepare ? -EIO : 0;
+}
+
+static void handoff_unprepare(struct clk_hw *hw)
+{
+}
+
+static int handoff_select(struct clk_hw *hw)
+{
+	struct handoff_fixture *f = container_of(hw, struct handoff_fixture, source);
+
+	if (f->fail_source)
+		return -EIO;
+	f->selected = true;
+	f->selects++;
+	return 0;
+}
+
+static void handoff_park(struct clk_hw *hw)
+{
+	struct handoff_fixture *f = container_of(hw, struct handoff_fixture, source);
+
+	f->selected = false;
+	f->parks++;
+}
+
+static int handoff_vote(struct clk_hw *hw)
+{
+	struct handoff_fixture *f = container_of(hw, struct handoff_fixture, gate);
+
+	if (!f->selected || f->fail_vote)
+		return -EIO;
+	f->voted = true;
+	return 0;
+}
+
+static void handoff_unvote(struct clk_hw *hw)
+{
+	struct handoff_fixture *f = container_of(hw, struct handoff_fixture, gate);
+
+	f->voted = false;
+}
+
+static int handoff_release(struct clk_hw *hw)
+{
+	struct handoff_fixture *f = container_of(hw, struct handoff_fixture, gate);
+
+	if (f->fail_release)
+		return -EIO;
+	handoff_unvote(hw);
+	return 0;
+}
+
+static const struct clk_ops handoff_source_ops = {
+	.prepare = handoff_prepare,
+	.unprepare = handoff_unprepare,
+	.enable = handoff_select,
+	.disable = handoff_park,
+};
+
+static const struct clk_ops handoff_gate_ops = {
+	.enable = handoff_vote,
+	.disable = handoff_unvote,
+	.handoff = handoff_release,
+	.recover_handoff = handoff_vote,
+};
+
+static int handoff_init(struct kunit *test)
+{
+	struct handoff_fixture *f;
+	int ret;
+
+	f = kunit_kzalloc(test, sizeof(*f), GFP_KERNEL);
+	if (!f)
+		return -ENOMEM;
+	test->priv = f;
+	f->upstream.hw.init = CLK_HW_INIT_NO_PARENT("handoff-root", &clk_dummy_rate_ops, 0);
+	f->upstream.rate = DUMMY_CLOCK_INIT_RATE;
+	ret = clk_hw_register_kunit(test, NULL, &f->upstream.hw);
+	if (ret)
+		return ret;
+	f->source.init = CLK_HW_INIT("handoff-src", "handoff-root", &handoff_source_ops,
+				     CLK_HANDOFF_PARENT | CLK_SET_RATE_GATE);
+	ret = clk_hw_register_kunit(test, NULL, &f->source);
+	if (ret)
+		return ret;
+	f->gate.init = CLK_HW_INIT("handoff-gate", "handoff-src", &handoff_gate_ops, 0);
+	ret = clk_hw_register_kunit(test, NULL, &f->gate);
+	if (ret)
+		return ret;
+
+	f->clk = clk_hw_get_clk_kunit(test, &f->gate, "owner");
+	if (IS_ERR(f->clk))
+		return PTR_ERR(f->clk);
+	f->other = clk_hw_get_clk_kunit(test, &f->gate, "other");
+	if (IS_ERR(f->other))
+		return PTR_ERR(f->other);
+	f->src = clk_hw_get_clk_kunit(test, &f->source, "source");
+	return PTR_ERR_OR_ZERO(f->src);
+}
+
+static void handoff_roundtrip(struct kunit *test)
+{
+	struct handoff_fixture *f = test->priv;
+
+	KUNIT_ASSERT_EQ(test, clk_prepare_enable(f->clk), 0);
+	KUNIT_ASSERT_EQ(test, clk_handoff_reserve(f->clk), 0);
+	KUNIT_ASSERT_EQ(test, clk_handoff(f->clk), 0);
+	KUNIT_EXPECT_FALSE(test, f->voted);
+	KUNIT_EXPECT_TRUE(test, f->selected);
+	KUNIT_EXPECT_FALSE(test, clk_hw_is_prepared(&f->gate));
+	KUNIT_EXPECT_FALSE(test, clk_hw_is_prepared(&f->source));
+	KUNIT_EXPECT_FALSE(test, clk_hw_is_enabled(&f->gate));
+	KUNIT_EXPECT_FALSE(test, clk_hw_is_enabled(&f->source));
+	KUNIT_EXPECT_FALSE(test, clk_hw_is_enabled(&f->upstream.hw));
+	f->selected = false;
+	KUNIT_ASSERT_EQ(test, clk_reclaim(f->clk), 0);
+	KUNIT_EXPECT_TRUE(test, f->voted);
+	KUNIT_EXPECT_EQ(test, f->selects, 2U);
+	clk_disable_unprepare(f->clk);
+	KUNIT_EXPECT_EQ(test, f->parks, 1U);
+	KUNIT_EXPECT_FALSE(test, f->selected);
+}
+
+static void handoff_conflict(struct kunit *test)
+{
+	struct handoff_fixture *f = test->priv;
+
+	KUNIT_ASSERT_EQ(test, clk_prepare_enable(f->clk), 0);
+	KUNIT_EXPECT_EQ(test, clk_handoff_reserve(f->other), -EBUSY);
+	KUNIT_ASSERT_EQ(test, clk_prepare_enable(f->other), 0);
+	KUNIT_EXPECT_EQ(test, clk_handoff_reserve(f->clk), -EBUSY);
+	clk_disable_unprepare(f->other);
+	KUNIT_ASSERT_EQ(test, clk_prepare(f->src), 0);
+	KUNIT_EXPECT_EQ(test, clk_handoff_reserve(f->clk), -EBUSY);
+	clk_unprepare(f->src);
+	KUNIT_ASSERT_EQ(test, clk_handoff_reserve(f->clk), 0);
+	KUNIT_EXPECT_EQ(test, clk_prepare(f->other), -EBUSY);
+	KUNIT_EXPECT_EQ(test, clk_enable(f->src), -EBUSY);
+	KUNIT_EXPECT_EQ(test, clk_handoff(f->other), -EPERM);
+	KUNIT_ASSERT_EQ(test, clk_reclaim(f->clk), 0);
+	KUNIT_EXPECT_EQ(test, f->selects, 1U);
+	KUNIT_EXPECT_TRUE(test, f->voted);
+	clk_disable_unprepare(f->clk);
+}
+
+static void handoff_retry(struct kunit *test)
+{
+	struct handoff_fixture *f = test->priv;
+
+	KUNIT_ASSERT_EQ(test, clk_prepare_enable(f->clk), 0);
+	KUNIT_ASSERT_EQ(test, clk_handoff_reserve(f->clk), 0);
+	f->fail_release = true;
+	KUNIT_EXPECT_EQ(test, clk_handoff(f->clk), -EIO);
+	KUNIT_EXPECT_TRUE(test, f->voted);
+	f->fail_release = false;
+	KUNIT_ASSERT_EQ(test, clk_reclaim(f->clk), 0);
+	KUNIT_ASSERT_EQ(test, clk_handoff_reserve(f->clk), 0);
+	KUNIT_ASSERT_EQ(test, clk_handoff(f->clk), 0);
+	KUNIT_EXPECT_EQ(test, clk_handoff(f->clk), -EALREADY);
+	KUNIT_EXPECT_EQ(test, clk_reclaim(f->other), -EPERM);
+	f->fail_prepare = true;
+	KUNIT_EXPECT_EQ(test, clk_reclaim(f->clk), -EIO);
+	KUNIT_EXPECT_FALSE(test, clk_hw_is_prepared(&f->upstream.hw));
+	f->fail_prepare = false;
+	f->fail_source = true;
+	KUNIT_EXPECT_EQ(test, clk_reclaim(f->clk), -EIO);
+	KUNIT_EXPECT_EQ(test, clk_prepare(f->other), -EBUSY);
+	f->fail_source = false;
+	f->fail_vote = true;
+	KUNIT_EXPECT_EQ(test, clk_reclaim(f->clk), -EIO);
+	KUNIT_EXPECT_FALSE(test, clk_hw_is_prepared(&f->source));
+	KUNIT_EXPECT_FALSE(test, clk_hw_is_enabled(&f->source));
+	KUNIT_EXPECT_EQ(test, f->parks, 0U);
+	KUNIT_EXPECT_EQ(test, clk_prepare(f->src), -EBUSY);
+	KUNIT_EXPECT_EQ(test, clk_enable(f->other), -EBUSY);
+	f->fail_vote = false;
+	KUNIT_ASSERT_EQ(test, clk_reclaim(f->clk), 0);
+	KUNIT_EXPECT_EQ(test, clk_reclaim(f->clk), -EPERM);
+	KUNIT_EXPECT_EQ(test, f->selects, 3U);
+	clk_disable_unprepare(f->clk);
+	KUNIT_EXPECT_EQ(test, f->parks, 1U);
+}
+
+static void handoff_unknown_vote(struct kunit *test)
+{
+	struct handoff_fixture *f = test->priv;
+
+	KUNIT_ASSERT_EQ(test, clk_prepare_enable(f->clk), 0);
+	KUNIT_ASSERT_EQ(test, clk_handoff_reserve(f->clk), 0);
+	f->fail_release = true;
+	KUNIT_ASSERT_EQ(test, clk_handoff(f->clk), -EIO);
+	/* The write landed but the provider could not verify it. */
+	f->voted = false;
+	f->fail_vote = true;
+	KUNIT_EXPECT_EQ(test, clk_handoff(f->clk), -EBUSY);
+	KUNIT_EXPECT_EQ(test, clk_reclaim(f->clk), -EIO);
+	KUNIT_EXPECT_EQ(test, clk_prepare_enable(f->other), -EBUSY);
+	KUNIT_EXPECT_FALSE(test, f->voted);
+	f->fail_vote = false;
+	KUNIT_ASSERT_EQ(test, clk_reclaim(f->clk), 0);
+	KUNIT_EXPECT_TRUE(test, f->voted);
+	KUNIT_EXPECT_EQ(test, f->parks, 0U);
+	clk_disable_unprepare(f->clk);
+	KUNIT_EXPECT_EQ(test, f->parks, 1U);
+}
+
+static void handoff_normal(struct kunit *test)
+{
+	struct handoff_fixture *f = test->priv;
+
+	KUNIT_EXPECT_EQ(test, clk_handoff_reserve(f->src), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, clk_handoff(f->clk), -EPERM);
+	KUNIT_ASSERT_EQ(test, clk_prepare_enable(f->clk), 0);
+	KUNIT_ASSERT_EQ(test, clk_prepare_enable(f->other), 0);
+	clk_disable_unprepare(f->clk);
+	KUNIT_EXPECT_TRUE(test, f->voted);
+	clk_disable_unprepare(f->other);
+	KUNIT_EXPECT_FALSE(test, f->voted);
+	KUNIT_EXPECT_EQ(test, f->parks, 1U);
+}
+
+static void handoff_spread(struct kunit *test)
+{
+	struct handoff_fixture *f = test->priv;
+	const struct clk_spread_spectrum ss = { .method = CLK_SPREAD_NO };
+
+	KUNIT_ASSERT_EQ(test, clk_prepare_enable(f->clk), 0);
+	KUNIT_ASSERT_EQ(test, clk_handoff_reserve(f->clk), 0);
+	KUNIT_EXPECT_EQ(test, clk_hw_set_spread_spectrum(&f->gate, &ss), -EBUSY);
+	KUNIT_ASSERT_EQ(test, clk_handoff(f->clk), 0);
+	KUNIT_EXPECT_EQ(test, clk_hw_set_spread_spectrum(&f->source, &ss), -EBUSY);
+	KUNIT_ASSERT_EQ(test, clk_reclaim(f->clk), 0);
+	KUNIT_EXPECT_EQ(test, clk_hw_set_spread_spectrum(&f->source, &ss), 0);
+	KUNIT_ASSERT_EQ(test, clk_handoff_reserve(f->clk), 0);
+	KUNIT_ASSERT_EQ(test, clk_handoff(f->clk), 0);
+	KUNIT_ASSERT_EQ(test, clk_reclaim(f->clk), 0);
+	clk_disable_unprepare(f->clk);
+	KUNIT_EXPECT_EQ(test, f->parks, 1U);
+}
+
+static void handoff_orphan(struct kunit *test)
+{
+	const char *parents[] = { "handoff-absent", "handoff-src" };
+	struct handoff_fixture *f = test->priv;
+	struct clk_hw *hw = &f->orphan.hw;
+	int ret;
+
+	hw->init = CLK_HW_INIT_PARENTS("handoff-orphan", parents,
+				       &clk_multiple_parents_mux_ops, 0);
+	KUNIT_ASSERT_EQ(test, clk_hw_register_kunit(test, NULL, hw), 0);
+	KUNIT_ASSERT_EQ(test, clk_prepare_enable(f->clk), 0);
+	KUNIT_ASSERT_EQ(test, clk_handoff_reserve(f->clk), 0);
+	KUNIT_ASSERT_EQ(test, clk_handoff(f->clk), 0);
+
+	/* A new registration makes CCF retry the now resolvable mux. */
+	f->orphan.current_parent = 1;
+	f->trigger.hw.init = CLK_HW_INIT_NO_PARENT("handoff-trigger", &clk_dummy_rate_ops, 0);
+	ret = clk_hw_register_kunit(test, NULL, &f->trigger.hw);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+	KUNIT_EXPECT_PTR_EQ(test, clk_hw_get_parent(hw), NULL);
+	KUNIT_ASSERT_EQ(test, clk_reclaim(f->clk), 0);
+	KUNIT_EXPECT_PTR_EQ(test, clk_hw_get_parent(hw), &f->source);
+	clk_disable_unprepare(f->clk);
+}
+
+static void handoff_exit(struct kunit *test)
+{
+	struct handoff_fixture *f = test->priv;
+
+	/* Recover a failed assertion before the managed handles are put. */
+	f->fail_prepare = false;
+	f->fail_source = false;
+	f->fail_vote = false;
+	clk_reclaim(f->clk);
+	if (clk_hw_is_enabled(&f->gate))
+		clk_disable_unprepare(f->clk);
+}
+
+static struct kunit_case handoff_cases[] = {
+	KUNIT_CASE(handoff_spread),
+	KUNIT_CASE(handoff_orphan),
+	KUNIT_CASE(handoff_roundtrip),
+	KUNIT_CASE(handoff_conflict),
+	KUNIT_CASE(handoff_retry),
+	KUNIT_CASE(handoff_unknown_vote),
+	KUNIT_CASE(handoff_normal),
+	{}
+};
+
+static struct kunit_suite handoff_suite = {
+	.name = "clk-handoff",
+	.init = handoff_init,
+	.exit = handoff_exit,
+	.test_cases = handoff_cases,
+};
 
 kunit_test_suites(
+	&handoff_suite,
 	&clk_assigned_rates_suite,
 	&clk_assigned_sscs_suite,
 	&clk_hw_get_dev_of_node_test_suite,
+	&clk_parse_clkspec_test_suite,
 	&clk_leaf_mux_set_rate_parent_test_suite,
 	&clk_test_suite,
 	&clk_multiple_parents_mux_test_suite,
@@ -3760,4 +4219,5 @@ kunit_test_suites(
 	&clk_uncached_test_suite,
 );
 MODULE_DESCRIPTION("Kunit tests for clk framework");
+MODULE_IMPORT_NS("EXPORTED_FOR_KUNIT_TESTING");
 MODULE_LICENSE("GPL v2");

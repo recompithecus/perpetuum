@@ -33,7 +33,10 @@
 #define S5KGNJ_REG_FRAME_COUNT		CCI_REG8(0x0005)
 #define S5KGNJ_FRAME_COUNT_STOPPED	0xff
 
-/* Mode select and, in its second byte, H and V flip as the module needs */
+/*
+ * Mode select and, in its second byte, H and V flip (0x03) as the module needs.
+ * Enabling both flips shifts Samsung's native GRBG Bayer order to GBRG.
+ */
 #define S5KGNJ_REG_MODE_SELECT		CCI_REG16(0x0100)
 #define S5KGNJ_MODE_STREAMING		0x0103
 
@@ -6743,7 +6746,7 @@ static int s5kgnj_disable_streams(struct v4l2_subdev *sd,
 static void s5kgnj_update_pad_format(const struct s5kgnj_mode *mode,
 				     struct v4l2_mbus_framefmt *fmt)
 {
-	fmt->code = MEDIA_BUS_FMT_SGRBG10_1X10;
+	fmt->code = MEDIA_BUS_FMT_SGBRG10_1X10;
 	fmt->width = mode->width;
 	fmt->height = mode->height;
 	fmt->field = V4L2_FIELD_NONE;
@@ -6754,6 +6757,7 @@ static void s5kgnj_update_pad_format(const struct s5kgnj_mode *mode,
 }
 
 static int s5kgnj_set_pad_format(struct v4l2_subdev *sd,
+				 const struct v4l2_subdev_client_info *ci,
 				 struct v4l2_subdev_state *state,
 				 struct v4l2_subdev_format *fmt)
 {
@@ -6804,7 +6808,7 @@ static int s5kgnj_enum_mbus_code(struct v4l2_subdev *sd,
 	if (code->index > 0)
 		return -EINVAL;
 
-	code->code = MEDIA_BUS_FMT_SGRBG10_1X10;
+	code->code = MEDIA_BUS_FMT_SGBRG10_1X10;
 
 	return 0;
 }
@@ -6816,7 +6820,7 @@ static int s5kgnj_enum_frame_size(struct v4l2_subdev *sd,
 	if (fse->index >= ARRAY_SIZE(s5kgnj_supported_modes))
 		return -EINVAL;
 
-	if (fse->code != MEDIA_BUS_FMT_SGRBG10_1X10)
+	if (fse->code != MEDIA_BUS_FMT_SGBRG10_1X10)
 		return -EINVAL;
 
 	fse->min_width = s5kgnj_supported_modes[fse->index].width;
@@ -6828,6 +6832,7 @@ static int s5kgnj_enum_frame_size(struct v4l2_subdev *sd,
 }
 
 static int s5kgnj_get_selection(struct v4l2_subdev *sd,
+				const struct v4l2_subdev_client_info *ci,
 				struct v4l2_subdev_state *sd_state,
 				struct v4l2_subdev_selection *sel)
 {
@@ -6862,7 +6867,7 @@ static int s5kgnj_init_state(struct v4l2_subdev *sd,
 		},
 	};
 
-	s5kgnj_set_pad_format(sd, state, &fmt);
+	s5kgnj_set_pad_format(sd, NULL, state, &fmt);
 
 	return 0;
 }

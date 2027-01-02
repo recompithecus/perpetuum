@@ -121,6 +121,14 @@ struct dev_pm_domain_list {
  *				powered-off until the ->sync_state() callback is
  *				invoked. This flag informs genpd to allow a
  *				power-off without waiting for ->sync_state().
+ *
+ * GENPD_FLAG_POWER_UNKNOWN:	Use this flag to inform	genpd that its initial
+ *				status for the PM domain is set to powered off,
+ *				which may not correctly reflect the state of the
+ *				HW, as it's unknown. If the PM domain becomes
+ *				powered on during boot, genpd will prevent it
+ *				from being powered off until the ->sync_state
+ *				callback is invoked for it.
  */
 #define GENPD_FLAG_PM_CLK	 (1U << 0)
 #define GENPD_FLAG_IRQ_SAFE	 (1U << 1)
@@ -133,6 +141,7 @@ struct dev_pm_domain_list {
 #define GENPD_FLAG_DEV_NAME_FW	 (1U << 8)
 #define GENPD_FLAG_NO_SYNC_STATE (1U << 9)
 #define GENPD_FLAG_NO_STAY_ON	 (1U << 10)
+#define GENPD_FLAG_POWER_UNKNOWN (1U << 11)
 
 enum gpd_status {
 	GENPD_STATE_ON = 0,	/* PM domain is on */
@@ -227,6 +236,8 @@ struct generic_pm_domain {
 			      struct device *dev, bool enable);
 	bool (*get_hwmode_dev)(struct generic_pm_domain *domain,
 			      struct device *dev);
+	/* Verify the requested control mode and physical power under the domain lock. */
+	int (*check_hwmode_on)(struct generic_pm_domain *domain, bool hwmode);
 	int (*attach_dev)(struct generic_pm_domain *domain,
 			  struct device *dev);
 	void (*detach_dev)(struct generic_pm_domain *domain,
@@ -330,6 +341,7 @@ void dev_pm_genpd_synced_poweroff(struct device *dev);
 void dev_pm_genpd_release_boot_on(struct device *dev);
 int dev_pm_genpd_set_hwmode(struct device *dev, bool enable);
 bool dev_pm_genpd_get_hwmode(struct device *dev);
+int dev_pm_genpd_check_hwmode_on(struct device *dev, bool hwmode);
 int dev_pm_genpd_rpm_always_on(struct device *dev, bool on);
 bool dev_pm_genpd_is_on(struct device *dev);
 
@@ -420,6 +432,11 @@ static inline int dev_pm_genpd_set_hwmode(struct device *dev, bool enable)
 static inline bool dev_pm_genpd_get_hwmode(struct device *dev)
 {
 	return false;
+}
+
+static inline int dev_pm_genpd_check_hwmode_on(struct device *dev, bool hwmode)
+{
+	return -EOPNOTSUPP;
 }
 
 static inline int dev_pm_genpd_rpm_always_on(struct device *dev, bool on)

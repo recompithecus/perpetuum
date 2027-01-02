@@ -2704,6 +2704,7 @@ int ath12k_wmi_send_scan_start_cmd(struct ath12k *ar,
 		arg->scan_priority = WMI_SCAN_PRIORITY_MEDIUM;
 	else
 		arg->scan_priority = WMI_SCAN_PRIORITY_LOW;
+	cmd->scan_priority = cpu_to_le32(arg->scan_priority);
 	cmd->notify_scan_events = cpu_to_le32(arg->notify_scan_events);
 
 	ath12k_wmi_copy_scan_event_cntrl_flags(cmd, arg);
@@ -7371,7 +7372,6 @@ static void ath12k_mgmt_rx_event(struct ath12k_base *ab, struct sk_buff *skb)
 	struct ath12k_wmi_mgmt_rx_arg rx_ev = {};
 	struct ath12k *ar;
 	struct ieee80211_rx_status *status = IEEE80211_SKB_RXCB(skb);
-	struct ieee80211_sta *pubsta = NULL;
 	struct ath12k_dp_link_peer *peer;
 	struct ieee80211_hdr *hdr;
 	bool is_4addr_null_pkt;
@@ -7472,11 +7472,6 @@ static void ath12k_mgmt_rx_event(struct ath12k_base *ab, struct sk_buff *skb)
 			spin_unlock_bh(&dp->dp_lock);
 			dev_kfree_skb(skb);
 			goto exit;
-		}
-		pubsta = peer->sta;
-		if (pubsta && pubsta->valid_links) {
-			status->link_valid = 1;
-			status->link_id = peer->link_id;
 		}
 		spin_unlock_bh(&dp->dp_lock);
 		goto send_rx;
@@ -10092,11 +10087,6 @@ static void ath12k_wmi_process_tpc_stats(struct ath12k_base *ab,
 	u32 event_count;
 	int ret;
 
-	if (!skb->data) {
-		ath12k_warn(ab, "No data present in tpc stats event\n");
-		return;
-	}
-
 	if (skb->len < (sizeof(*fixed_param) + TLV_HDR_SIZE)) {
 		ath12k_warn(ab, "TPC stats event size invalid\n");
 		return;
@@ -11017,6 +11007,58 @@ int ath12k_wmi_wow_add_wakeup_event(struct ath12k *ar, u32 vdev_id,
 	ret = ath12k_wmi_cmd_send(ar->wmi, skb, WMI_WOW_ENABLE_DISABLE_WAKE_EVENT_CMDID);
 	if (ret) {
 		ath12k_warn(ar->ab, "failed to send WMI_WOW_ENABLE_DISABLE_WAKE_EVENT_CMDID\n");
+		dev_kfree_skb(skb);
+	}
+
+	return ret;
+}
+
+int ath12k_wmi_wow_set_action_wakeup(struct ath12k *ar,
+				     const struct wmi_wow_action_wakeup_arg *arg)
+{
+	struct wmi_wow_set_action_wake_up_cmd *cmd;
+	struct wmi_tlv *tlv;
+	struct sk_buff *skb;
+	__le32 *action_per_cat;
+	void *ptr;
+	size_t array_len, len;
+	int i, ret;
+
+	array_len = WMI_WOW_MAX_ACTION_CATEGORY * sizeof(__le32);
+	len = sizeof(*cmd) + sizeof(*tlv) + array_len;
+
+	skb = ath12k_wmi_alloc_skb(ar->wmi->wmi_ab, len);
+	if (!skb)
+		return -ENOMEM;
+
+	ptr = skb->data;
+	cmd = ptr;
+	cmd->tlv_header = ath12k_wmi_tlv_cmd_hdr(WMI_TAG_WOW_SET_ACTION_WAKE_UP_CMD,
+						 sizeof(*cmd));
+	cmd->vdev_id = cpu_to_le32(arg->vdev_id);
+	cmd->operation = cpu_to_le32(arg->op);
+	for (i = 0; i < WMI_WOW_ACTION_CATEGORY_MAP_WORDS; i++)
+		cmd->action_category_map[i] =
+			cpu_to_le32(arg->action_category_map[i]);
+
+	ptr += sizeof(*cmd);
+	tlv = ptr;
+	tlv->header = ath12k_wmi_tlv_hdr(WMI_TAG_ARRAY_UINT32, array_len);
+	ptr += sizeof(*tlv);
+
+	action_per_cat = ptr;
+	for (i = 0; i < WMI_WOW_MAX_ACTION_CATEGORY; i++)
+		action_per_cat[i] = cpu_to_le32(arg->action_per_category[i]);
+
+	ath12k_dbg(ar->ab, ATH12K_DBG_WMI,
+		   "wmi tlv wow set action wakeup vdev_id %u op %u cat0 %#x\n",
+		   arg->vdev_id, arg->op, arg->action_category_map[0]);
+
+	ret = ath12k_wmi_cmd_send(ar->wmi, skb, WMI_WOW_SET_ACTION_WAKE_UP_CMDID);
+	if (ret) {
+		ath12k_warn(ar->ab,
+			    "failed to send WMI_WOW_SET_ACTION_WAKE_UP_CMDID: %d\n",
+			    ret);
 		dev_kfree_skb(skb);
 	}
 

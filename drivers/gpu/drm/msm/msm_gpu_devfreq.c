@@ -463,6 +463,12 @@ void msm_devfreq_suspend(struct msm_gpu *gpu)
 
 	cancel_idle_work(df);
 	cancel_boost_work(df);
+	/*
+	 * Cancelling boost_work drops the timer that would have cleared
+	 * boost_freq. Clear the QoS floor here so a quick runtime suspend
+	 * does not leave the GPU pinned at a stale boost clock across idle.
+	 */
+	dev_pm_qos_update_request(&df->boost_freq, 0);
 }
 
 static void msm_devfreq_boost_work(struct kthread_work *work)
@@ -498,7 +504,7 @@ void msm_devfreq_boost(struct msm_gpu *gpu, unsigned factor)
 }
 
 /*
- * A fence still pending 3ms before its deadline: the clock running its work
+ * A fence still pending shortly before its deadline: the clock running its work
  * was not enough. Raise the floor one OPP above that clock for a polling
  * window. Doubling it sent a 645 MHz Adreno to its 1150 MHz top whenever a
  * frame ran late, and a boost doubled an already boosted clock. A frame still
@@ -568,10 +574,15 @@ void msm_devfreq_active(struct msm_gpu *gpu)
 	 * If we've been idle for a significant fraction of a polling
 	 * interval, then we won't meet the threshold of busyness for
 	 * the governor to ramp up the freq.. so give some boost
+	 *
+	 * Not on top of a minimum clock someone holds: that already is the
+	 * clock to start from, and a late frame raises it at its deadline.
+	 * Doubling it sent every lone frame, a key press or a cursor's blink,
+	 * to the top OPP for a polling window.
 	 */
-	if (idle_time > msm_devfreq_profile.polling_ms) {
+	if (idle_time > msm_devfreq_profile.polling_ms &&
+	    !dev_pm_qos_read_value(&gpu->pdev->dev, DEV_PM_QOS_MIN_FREQUENCY))
 		msm_devfreq_boost(gpu, 2);
-	}
 }
 
 
