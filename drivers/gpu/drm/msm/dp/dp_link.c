@@ -784,6 +784,38 @@ bool msm_dp_link_send_test_response(struct msm_dp_link *msm_dp_link)
 	return ret == 1;
 }
 
+/**
+ * msm_dp_link_lttpr_init() - detect LTTPRs and put them in non-transparent mode
+ * @msm_dp_link: DP link
+ * @dpcd: the DPRX capabilities
+ *
+ * Reads the LTTPR common capabilities and runs the transparent ->
+ * non-transparent sequence of DP v2.0 3.6.6.1, which also resets the
+ * LTTPRs' link training state.
+ *
+ * Returns: the number of LTTPRs to train in non-transparent mode, 0 when
+ * there are none or they stay transparent.
+ */
+int msm_dp_link_lttpr_init(struct msm_dp_link *msm_dp_link, const u8 *dpcd)
+{
+	struct msm_dp_link_private *link =
+		container_of(msm_dp_link, struct msm_dp_link_private, msm_dp_link);
+	int rc, lttpr_count;
+
+	if (drm_dp_read_lttpr_common_caps(link->aux, dpcd,
+					  msm_dp_link->lttpr_common_caps))
+		return 0;
+
+	lttpr_count = drm_dp_lttpr_count(msm_dp_link->lttpr_common_caps);
+	rc = drm_dp_lttpr_init(link->aux, lttpr_count);
+	if (rc) {
+		DRM_ERROR("failed to set LTTPRs transparency mode, rc=%d\n", rc);
+		return 0;
+	}
+
+	return lttpr_count;
+}
+
 int msm_dp_link_psm_config(struct msm_dp_link *msm_dp_link,
 			      struct msm_dp_link_info *link_info, bool enable)
 {

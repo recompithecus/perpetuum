@@ -154,25 +154,37 @@ static void drm_bridge_connector_hpd_notify(struct drm_connector *connector,
 	}
 }
 
+static bool drm_bridge_connector_should_send_hotplug(
+		enum drm_connector_status old_status,
+		enum drm_connector_status new_status, bool force_hotplug)
+{
+	return force_hotplug || old_status != new_status;
+}
+
 static void drm_bridge_connector_handle_hpd(struct drm_bridge_connector *drm_bridge_connector,
-					    enum drm_connector_status status)
+					    enum drm_connector_status status,
+					    bool force_hotplug)
 {
 	struct drm_connector *connector = &drm_bridge_connector->base;
 	struct drm_device *dev = connector->dev;
+	enum drm_connector_status old_status;
 
 	mutex_lock(&dev->mode_config.mutex);
+	old_status = connector->status;
 	connector->status = status;
 	mutex_unlock(&dev->mode_config.mutex);
 
 	drm_bridge_connector_hpd_notify(connector, status);
 
-	drm_kms_helper_connector_hotplug_event(connector);
+	if (drm_bridge_connector_should_send_hotplug(old_status, status,
+						      force_hotplug))
+		drm_kms_helper_connector_hotplug_event(connector);
 }
 
 static void drm_bridge_connector_hpd_cb(void *cb_data,
 					enum drm_connector_status status)
 {
-	drm_bridge_connector_handle_hpd(cb_data, status);
+	drm_bridge_connector_handle_hpd(cb_data, status, true);
 }
 
 static void drm_bridge_connector_oob_hotplug_event(struct drm_connector *connector,
@@ -181,7 +193,7 @@ static void drm_bridge_connector_oob_hotplug_event(struct drm_connector *connect
 	struct drm_bridge_connector *bridge_connector =
 		to_drm_bridge_connector(connector);
 
-	drm_bridge_connector_handle_hpd(bridge_connector, status);
+	drm_bridge_connector_handle_hpd(bridge_connector, status, false);
 }
 
 static void drm_bridge_connector_enable_hpd(struct drm_connector *connector)

@@ -236,6 +236,8 @@ static const char *heap_id_2_name(enum tee_dma_heap_id id)
 		return "protected,trusted-ui";
 	case TEE_DMA_HEAP_SECURE_VIDEO_RECORD:
 		return "protected,secure-video-record";
+	case TEE_DMA_HEAP_SPSS_SHARED:
+		return "qcom,secure-sp-tz";
 	default:
 		return NULL;
 	}

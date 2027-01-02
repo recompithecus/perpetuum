@@ -120,6 +120,7 @@ bool msm_dp_link_send_test_response(struct msm_dp_link *msm_dp_link);
 int msm_dp_link_psm_config(struct msm_dp_link *msm_dp_link,
 		struct msm_dp_link_info *link_info, bool enable);
 bool msm_dp_link_send_edid_checksum(struct msm_dp_link *msm_dp_link, u8 checksum);
+int msm_dp_link_lttpr_init(struct msm_dp_link *msm_dp_link, const u8 *dpcd);
 
 /**
  * msm_dp_link_get() - get the functionalities of dp test module

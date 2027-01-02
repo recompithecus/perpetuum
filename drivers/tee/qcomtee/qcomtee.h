@@ -39,6 +39,9 @@ struct qcomtee {
 	u32 xa_last_id;
 	u32 qtee_version;
 	bool single_release;
+	phys_addr_t spu_tz_base;
+	size_t spu_tz_size;
+	bool spu_tz_assigned;
 };
 
 extern bool qcomtee_legacy;

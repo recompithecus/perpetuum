@@ -401,6 +401,18 @@ config XLNX_R5_REMOTEPROC
 
 	  It's safe to say N if not interested in using RPU r5f cores.
 
+config QCOM_SPSS
+	tristate "Qualcomm secure processor of the SM-X910"
+	depends on ARCH_QCOM
+	depends on RPMSG_QCOM_GLINK_SPSS
+	select QCOM_MDT_LOADER
+	select QCOM_PAS
+	select QCOM_RPROC_COMMON
+	help
+	  Starts the secure processor (SPSS), which holds the key of the
+	  fingerprint data on the Galaxy Tab S9 Ultra. It loads by name only
+	  and then adds the device node itself.
+
 endif # REMOTEPROC
 
 endmenu

@@ -3,11 +3,15 @@
  * Copyright (c) 2017-2020, The Linux Foundation. All rights reserved.
  */
 
+#include <linux/jiffies.h>
+#include <linux/property.h>
 #include <linux/string_choices.h>
+#include <linux/suspend.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_atomic.h>
 #include <drm/drm_bridge.h>
 #include <drm/drm_bridge_connector.h>
+#include <drm/drm_connector.h>
 #include <drm/drm_crtc.h>
 
 #include "msm_drv.h"
@@ -310,6 +314,52 @@ static const struct drm_bridge_funcs msm_edp_bridge_ops = {
 	.debugfs_init = msm_edp_bridge_debugfs_init,
 };
 
+static void msm_dp_bridge_deferred_hpd_work(struct work_struct *work)
+{
+	struct msm_dp_bridge *msm_dp_bridge =
+		container_of(to_delayed_work(work), struct msm_dp_bridge,
+			     deferred_hpd_work);
+	struct device *dev = &msm_dp_bridge->msm_dp_display->pdev->dev;
+	enum drm_connector_status status;
+
+	if (!READ_ONCE(msm_dp_bridge->deferred_hpd_pending))
+		return;
+
+	status = READ_ONCE(msm_dp_bridge->deferred_hpd_status);
+	WRITE_ONCE(msm_dp_bridge->deferred_hpd_pending, false);
+
+	dev_info(dev,
+		 "replaying deferred Type-C DP HPD status=%d after first resume\n",
+		 status);
+	msm_dp_bridge_hpd_notify(&msm_dp_bridge->bridge, NULL, status);
+}
+
+static int msm_dp_bridge_pm_notifier(struct notifier_block *notifier,
+				     unsigned long action, void *unused)
+{
+	struct msm_dp_bridge *msm_dp_bridge =
+		container_of(notifier, struct msm_dp_bridge, pm_notifier);
+
+	if (action != PM_POST_SUSPEND ||
+	    !READ_ONCE(msm_dp_bridge->defer_hpd_until_resume))
+		return NOTIFY_DONE;
+
+	WRITE_ONCE(msm_dp_bridge->defer_hpd_until_resume, false);
+	if (READ_ONCE(msm_dp_bridge->deferred_hpd_pending))
+		schedule_delayed_work(&msm_dp_bridge->deferred_hpd_work,
+				      msecs_to_jiffies(3000));
+
+	return NOTIFY_OK;
+}
+
+static void msm_dp_bridge_unregister_pm_notifier(void *data)
+{
+	struct msm_dp_bridge *msm_dp_bridge = data;
+
+	unregister_pm_notifier(&msm_dp_bridge->pm_notifier);
+	cancel_delayed_work_sync(&msm_dp_bridge->deferred_hpd_work);
+}
+
 int msm_dp_bridge_init(struct msm_dp *msm_dp_display, struct drm_device *dev,
 		   struct drm_encoder *encoder, bool yuv_supported)
 {
@@ -328,6 +378,32 @@ int msm_dp_bridge_init(struct msm_dp *msm_dp_display, struct drm_device *dev,
 	bridge = &msm_dp_bridge->bridge;
 	bridge->type = msm_dp_display->connector_type;
 	bridge->ycbcr_420_allowed = yuv_supported;
+	/*
+	 * Keep the DP controller's firmware node on the terminal bridge.  The
+	 * bridge connector then exposes the same fwnode to out-of-band Type-C
+	 * HPD notifications on systems where HPD is carried only by USB-PD.
+	 */
+	bridge->of_node = msm_dp_display->pdev->dev.of_node;
+
+	if (!msm_dp_display->is_edp &&
+	    device_property_read_bool(&msm_dp_display->pdev->dev,
+				      "qcom,defer-hpd-until-first-resume")) {
+		INIT_DELAYED_WORK(&msm_dp_bridge->deferred_hpd_work,
+				  msm_dp_bridge_deferred_hpd_work);
+		msm_dp_bridge->pm_notifier.notifier_call =
+			msm_dp_bridge_pm_notifier;
+		msm_dp_bridge->defer_hpd_until_resume = true;
+
+		rc = register_pm_notifier(&msm_dp_bridge->pm_notifier);
+		if (rc)
+			return rc;
+
+		rc = devm_add_action_or_reset(dev->dev,
+				msm_dp_bridge_unregister_pm_notifier,
+				msm_dp_bridge);
+		if (rc)
+			return rc;
+	}
 
 	/*
 	 * Many ops only make sense for DP. Why?

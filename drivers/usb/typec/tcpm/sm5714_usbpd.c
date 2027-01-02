@@ -67,6 +67,14 @@
 #define SM5714_REG_PD_STATE3		0xd8
 #define  SM5714_PD_RESET_WAIT		GENMASK(2, 1)
 
+/*
+ * How long Try.SNK holds Rd. CC_STATUS reports a source only once it has
+ * turned VBUS on, so within tDRPTry (100 ms) no partner can win: it needs about
+ * 600 ms to turn round from sink to source. A Thunderbolt dock took 412 ms. A
+ * device that is only a sink gets its power that much later.
+ */
+#define SM5714_TRY_SNK_MS		600
+
 /* How often the attach watchdog samples CC while the port is idle. */
 #define SM5714_CC_WATCH_MS		4000
 
@@ -87,6 +95,7 @@ struct sm5714_usbpd {
 	bool irq_saw_attach;
 	bool watch_saw_attach;
 	bool suspended;
+	bool dock_reset;
 };
 
 static const struct regmap_config sm5714_usbpd_regmap_config = {
@@ -810,6 +819,44 @@ static irqreturn_t sm5714_usbpd_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+/*
+ * A powered dock and the chip both keep their state over a restart of the
+ * tablet, and some docks then never send their capabilities again. Show Rp for
+ * a moment, which such a source takes for an unplug, and leave both pins open.
+ * TCPM then starts from scratch, as after a replug. The old data role and a
+ * source on CC tell a dock from a computer.
+ */
+static int sm5714_usbpd_reset_dock(struct sm5714_usbpd *sm)
+{
+	unsigned int cc, roles;
+	int ret;
+
+	ret = regmap_read(sm->regmap, SM5714_REG_PD_CNTL2, &roles);
+	if (ret)
+		return ret;
+	ret = regmap_read(sm->regmap, SM5714_REG_CC_STATUS, &cc);
+	if (ret)
+		return ret;
+	if (!(roles & BIT(0)) ||
+	    (cc & SM5714_CC_ATTACH_MASK) != SM5714_CC_ATTACH_SOURCE)
+		return 0;
+
+	ret = regmap_write(sm->regmap, SM5714_REG_CC_CNTL1, 0x49);
+	if (!ret)
+		ret = regmap_write(sm->regmap, SM5714_REG_CC_CNTL3, 0x81);
+	if (ret)
+		return ret;
+	msleep(200);
+	ret = regmap_write(sm->regmap, SM5714_REG_CC_CNTL3, 0x88);
+	if (ret)
+		return ret;
+	msleep(50);
+	sm->dock_reset = true;
+	dev_info(sm->dev, "reset a dock that stayed powered\n");
+
+	return 0;
+}
+
 static int sm5714_usbpd_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
@@ -842,7 +889,13 @@ static int sm5714_usbpd_probe(struct i2c_client *client)
 		return dev_err_probe(dev, -EINVAL,
 				     "missing usb-c-connector child\n");
 
+	ret = sm5714_usbpd_reset_dock(sm);
+	if (ret)
+		goto put_fwnode;
+
 	sm->tcpc.fwnode = sm->connector;
+	sm->tcpc.adopt_retained_source_ufp = true;
+	sm->tcpc.try_snk_ms = SM5714_TRY_SNK_MS;
 	sm->tcpc.init = sm5714_usbpd_init;
 	sm->tcpc.get_vbus = sm5714_usbpd_get_vbus;
 	sm->tcpc.get_current_limit = sm5714_usbpd_get_current_limit;
@@ -883,7 +936,7 @@ static int sm5714_usbpd_probe(struct i2c_client *client)
 	 * between host and unattached.
 	 */
 	mod_delayed_work(system_dfl_wq, &sm->cc_resync_work,
-			 msecs_to_jiffies(1500));
+			 msecs_to_jiffies(sm->dock_reset ? 3000 : 1500));
 	/* The watchdog starts later, so the two never race over one edge. */
 	queue_delayed_work(system_dfl_wq, &sm->cc_watch_work,
 			   msecs_to_jiffies(5000));
